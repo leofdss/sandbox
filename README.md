@@ -294,6 +294,8 @@ APP_PORT=8080 ./sandbox.sh ports
 
 O container do agente fica somente na rede interna `sandbox_internal`, sem rota padrão nem DNS externo. A única saída é o serviço `egress-proxy` (tinyproxy, container `sandbox-ai-egress`), que também está na rede `sandbox_egress` e encaminha apenas para os domínios de [`blackbox/config/egress/allowlist.txt`](blackbox/config/egress/allowlist.txt), e HTTPS somente na porta 443. `HTTP(S)_PROXY` já vem configurado, então `curl`, `git`, `npm`, `pip`, `cargo`, OpenCode e pulls do Podman aninhado funcionam sem ajuste; programas que ignoram o proxy simplesmente não têm rede. O `verify` confirma que não há rota direta, que um host fora da lista é negado e que um host liberado responde.
 
+A lista já inclui os principais provedores usados pelo `/connect` do OpenCode: OpenCode Zen, Anthropic, OpenAI (inclusive login ChatGPT), Azure OpenAI, Google Gemini, GitHub Copilot, OpenRouter, Groq, Together, Fireworks, Cerebras, Hugging Face, Mistral, DeepSeek, xAI, Z.ai, Cohere e Moonshot/Kimi (inclusive o plano Kimi For Coding). **AWS Bedrock e Google Vertex AI ficam de fora**, porque exigiriam liberar `amazonaws.com` ou `googleapis.com` inteiros; libere-os conscientemente se precisar. Modelos locais no host (Ollama, LM Studio) também não são alcançáveis, pois a rede interna não tem rota para o host. Cada provedor liberado é um destino possível para dados, então remova os que você não usa.
+
 ### Liberar domínios na allowlist
 
 A lista fica dentro da imagem, então editar o arquivo só tem efeito depois de um novo build.
