@@ -38,7 +38,7 @@ flowchart LR
         secrets["🚫 HOME, chaves SSH e<br/>socket Podman/Docker do host"]
     end
 
-    allow["✅ Allowlist<br/>IA, GitHub, registros OCI,<br/>npm, PyPI,<br/>Rust: crates.io, rustup"]
+    allow["✅ Allowlist<br/>IA: Anthropic, OpenAI, Gemini,<br/>Kimi, OpenRouter e outros<br/>GitHub, registros OCI,<br/>npm, PyPI, crates.io, rustup"]
     deny["⛔ Resto da internet"]
 
     user --> dev
