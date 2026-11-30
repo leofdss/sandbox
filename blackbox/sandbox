@@ -89,6 +89,7 @@ need_host() {
     [[ "$(podman info --format '{{.Host.Security.Rootless}}')" == "true" ]] || \
         die "O Podman do host precisa estar em modo rootless."
     [[ -c /dev/fuse ]] || die "/dev/fuse é necessário para o Podman aninhado."
+    command -v ip >/dev/null || die "iproute2 (comando ip) é necessário para negar as redes do host no proxy."
     [[ -d "${WORKSPACE_DIR}" ]] || die "WORKSPACE_DIR não existe: ${WORKSPACE_DIR}"
 }
 
@@ -114,6 +115,16 @@ proxy_running() {
     [[ "$(podman inspect --format '{{.State.Running}}' "${PROXY_NAME}" 2>/dev/null)" == "true" ]]
 }
 
+# IPv4 addresses of the host with their subnets (e.g. 203.0.113.7/24). The
+# egress proxy denies them on top of every non-public range, so a host with a
+# public IP (a server) and its neighbours stay unreachable from the sandbox.
+host_networks() {
+    local nets
+    nets="$(ip -o -4 addr show scope global | awk '{print $4}' | sort -u | xargs)" \
+        || die "não foi possível listar as redes do host (ip addr)."
+    printf '%s' "${nets}"
+}
+
 current_profile() {
     podman inspect --format '{{ index .Config.Labels "ai.sandbox.profile" }}' "${NAME}" 2>/dev/null || true
 }
@@ -125,6 +136,8 @@ current_config_id() {
 start() {
     need_host
     export SANDBOX_PROFILE="${profile}"
+    SANDBOX_HOST_NETS="$(host_networks)"
+    export SANDBOX_HOST_NETS
 
     # Building here only happens on the first start. Later image rebuilds are
     # deliberate (./sandbox build) and are detected through the image ID.
@@ -147,6 +160,8 @@ start() {
         printf 'WORKSPACE_DIR=%s\n' "${WORKSPACE_DIR}"
         printf 'SANDBOX_PROFILE=%s\n' "${SANDBOX_PROFILE}"
         printf 'SANDBOX_PIDS_LIMIT=%s\n' "${SANDBOX_PIDS_LIMIT:-2048}"
+        # A new host address (other network, new IP) recreates the proxy.
+        printf 'SANDBOX_HOST_NETS=%s\n' "${SANDBOX_HOST_NETS}"
         if [[ "${profile}" == "headless-ports" ]]; then
             printf 'APP_PORT=%s\n' "${APP_PORT:-}"
         fi
@@ -351,6 +366,7 @@ host_doctor() {
     printf 'compose: '; podman-compose --version
     printf 'rootless: %s\n' "$(podman info --format '{{.Host.Security.Rootless}}')"
     printf '/dev/fuse: '; [[ -c /dev/fuse ]] && echo ok || echo ausente
+    printf 'redes do host negadas no proxy: %s\n' "$(host_networks 2>/dev/null || echo '?')"
     printf 'workspace: %s\n' "${WORKSPACE_DIR}"
     printf 'Wayland: '
     canonical_socket "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${WAYLAND_DISPLAY:-wayland-0}" || echo 'não detectado'

@@ -4,6 +4,8 @@
 
 O repositório (clonado em qualquer pasta do host; aqui chamada de `<raiz>`) contém o ambiente em `<raiz>/blackbox/` e o espaço do usuário em `<raiz>/sandbox/`. Não presuma um caminho absoluto fixo no host. O diretório `blackbox/` constrói um ambiente de desenvolvimento reproduzível com OpenCode V2, Git, Podman e podman-compose. O container externo é rootless e o Podman interno usa armazenamento próprio. Wayland, áudio e GPU são perfis opcionais.
 
+**Propósito:** executar agentes de IA e fazer experimentos sem prejudicar o computador host. O agente acessa a internet, mas nunca o PC (arquivos fora de `/workspace`, motor de containers, credenciais, serviços do host e da LAN). O modelo de ameaça é **erro, não malícia**: o ambiente protege o host de um agente confiável que erra, não de um agente hostil. Veja `docs/SECURITY.md`, seção "Objetivo de proteção".
+
 A separação é obrigatória: o ambiente fica em `<raiz>/blackbox/`; os projetos do usuário ficam em `<raiz>/sandbox/`, montados como `/workspace` no container. O `blackbox` não é montado por padrão. Estas instruções e os agentes gerenciados são copiados para `/etc/opencode` na imagem e se aplicam a qualquer projeto do usuário.
 
 **Onde você está?** Se o diretório atual é `/workspace` e existe `/etc/opencode`, você está **dentro do container**: só os projetos do usuário estão visíveis, `blackbox/` não existe e alterações no ambiente não podem ser feitas daqui. Caso contrário, você está no host, com acesso ao repositório completo.
@@ -40,7 +42,7 @@ Use `VERIFY_PULL=0 sandbox-verify` para verificações sem baixar a imagem BusyB
 
 - Não montar `/run/user/*/podman/podman.sock`, `/var/run/docker.sock`, o `HOME` completo, chaves SSH ou sockets de agentes do host.
 - Não adicionar `privileged: true`, `network_mode: host`, `cap_add: SYS_ADMIN`, `security_opt: seccomp=unconfined` ou `user: "0"` como solução de problema.
-- Não ligar o serviço `dev` a uma rede com saída nem remover `HTTP(S)_PROXY` para contornar o proxy de egress. Se um destino necessário for negado, informar o usuário e propor a linha para `config/egress/allowlist.txt`.
+- Não ligar o serviço `dev` a uma rede com saída nem remover `HTTP(S)_PROXY` para contornar o proxy de egress. O agente nunca pode alcançar o PC do usuário: o proxy libera só IPv4 público (HTTPS 443, SSH 22 e HTTP 80) e nega as redes do host (`EGRESS_DENY`); não afrouxar `scripts/egress-proxy.py` nem reativar IPv6 para alcançar host, LAN ou outros containers. Se um destino necessário for negado, informar o usuário.
 - Não usar `no-new-privileges` no container externo sem investigar: `newuidmap` e `newgidmap` são necessários para o rootless aninhado.
 - `/dev/fuse` e `label=disable` são exceções deliberadas para o Podman aninhado. Explicar qualquer alteração em `docs/SECURITY.md`.
 - Não montar todo o `XDG_RUNTIME_DIR`. Expor somente os sockets necessários.

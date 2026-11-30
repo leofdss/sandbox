@@ -6,6 +6,12 @@ Nenhum caminho deste guia depende do computador onde o repositório foi criado. 
 
 > **Linux ou WSL2.** Em Linux o ambiente usa apenas containers rootless. No Windows, WSL2 já é uma camada de virtualização do próprio sistema; este projeto não cria uma VM adicional. Em macOS/Windows sem WSL, o Podman Machine normalmente já usa uma VM.
 
+## Propósito
+
+Executar agentes de IA e fazer experimentos sem prejudicar o computador onde eles rodam. O agente pode acessar a internet, mas não o PC: não alcança arquivos fora da pasta do projeto, o motor de containers do host, credenciais, nem serviços do host ou da rede local.
+
+O modelo de ameaça é o **erro, não a malícia**: um agente bem-intencionado que, por incompetência, rode um comando destrutivo, apague o que não devia ou acesse um serviço local por engano. Usamos apenas agentes open source, com comunidade grande e boa reputação. Brechas que só um agente deliberadamente hostil exploraria (escape de container pelo kernel, IP público do roteador, perfis gráficos opcionais) são limites conhecidos e aceitos, descritos em [SECURITY.md](blackbox/docs/SECURITY.md).
+
 ## Visão geral
 
 ```mermaid
@@ -30,7 +36,7 @@ flowchart LR
                 dbx["distrobox<br/>Fedora, Ubuntu…"]
                 nested --> dbx
             end
-            proxy["🛡️ egress-proxy<br/>tinyproxy · somente leitura"]
+            proxy["🛡️ egress-proxy<br/>só IPs públicos · somente leitura"]
         end
 
         volumes[("💾 Volumes nomeados<br/>credenciais, sessões,<br/>imagens aninhadas")]
@@ -38,8 +44,8 @@ flowchart LR
         secrets["🚫 HOME, chaves SSH e<br/>socket Podman/Docker do host"]
     end
 
-    allow["✅ Allowlist<br/>IA: Anthropic, OpenAI, Gemini,<br/>Kimi, OpenRouter e outros<br/>GitHub, registros OCI,<br/>npm, PyPI, crates.io, rustup"]
-    deny["⛔ Resto da internet"]
+    allow["🌐 Internet pública IPv4<br/>qualquer domínio ou IP público<br/>HTTPS :443 · SSH :22 · HTTP :80"]
+    deny["⛔ Seu PC e a rede local<br/>IPs do host, LAN, loopback,<br/>link-local, IPv6, outros containers"]
 
     user --> dev
     blackbox -.->|"./sandbox build"| dev
@@ -48,18 +54,18 @@ flowchart LR
     gui -.->|"sockets individuais"| dev
     secrets -.-x|"nunca montados"| dev
     dev -->|"HTTP(S)_PROXY"| proxy
-    proxy -->|"HTTPS :443"| allow
+    proxy -->|"IP público"| allow
     proxy -.-x|"negado"| deny
 ```
 
-Um agente de IA trabalha num container rootless que só enxerga a pasta `sandbox/`. Ele não tem rede própria: tudo sai por um proxy que libera apenas uma lista de domínios. Dentro dele há Podman e distrobox para criar outros ambientes sem tocar no host. A validação do contrato de saúde e isolamento é feita por `./sandbox.sh validate`.
+Um agente de IA trabalha num container rootless que só enxerga a pasta `sandbox/`. Ele não tem rede própria: tudo sai por um proxy que libera a internet pública e bloqueia a rede local. Dentro dele há Podman e distrobox para criar outros ambientes sem tocar no host. A validação do contrato de saúde e isolamento é feita por `./sandbox.sh validate`.
 
 ## Por que esta abordagem?
 
 - O agente vê somente o diretório escolhido como `/workspace`, não o seu `HOME`.
 - O Podman roda **dentro** do sandbox, com imagens e containers aninhados em volume separado.
 - Não há `--privileged`, `SYS_ADMIN`, socket Docker/Podman do host, SSH agent ou credenciais herdadas.
-- A saída de rede passa por um proxy com allowlist de domínios; sem ele o agente não tem rede.
+- A saída de rede passa por um proxy que só conecta em IPs públicos (nunca host, LAN ou outros containers); sem ele o agente não tem rede.
 - Imagem base, OpenCode e starship são fixados por digest/checksum para builds reproduzíveis.
 - Credenciais do OpenCode ficam em volumes nomeados, fora do repositório.
 - Wayland usa um único socket; PipeWire não é necessário para abrir janelas e só entra para mídia.
@@ -81,11 +87,12 @@ Consulte o [modelo de ameaças e limites](blackbox/docs/SECURITY.md): container 
 │   ├── .env.example                  modelo das variáveis opcionais
 │   ├── scripts/                      entrypoint, healthcheck e testes (copiados para a imagem)
 │   ├── scripts/validate.sh           contrato de saúde e isolamento
+│   ├── scripts/egress-proxy.py       proxy de saída: só IPs públicos
 │   ├── scripts/distrobox-*.sh        adaptação do distrobox ao Podman aninhado
 │   ├── config/opencode/              políticas e instruções gerenciadas do OpenCode
-│   ├── config/egress/                proxy e allowlist de saída
 │   ├── config/sandbox.fish           shell interativo (fish + starship)
 │   ├── config/distrobox.conf         padrões do distrobox
+│   ├── config/ssh_config.conf        SSH (porta 22) pelo proxy de saída
 │   ├── .opencode/                    agentes revisores e comando /verify
 │   └── docs/                         arquitetura, segurança, GUI, OpenCode e fontes
 └── sandbox/                          PROJETOS DO USUÁRIO (vira /workspace dentro do container)
@@ -235,7 +242,7 @@ distrobox enter ubuntu
 sudo apt update && sudo apt install -y build-essential
 ```
 
-Os distroboxes ficam no volume `podman-storage` e sobrevivem à recriação do sandbox. Eles herdam a rede do sandbox, portanto também só saem pelo proxy: o `sudo` preserva as variáveis de proxy, mas repositórios de pacotes fora da allowlist precisam ser [liberados](#liberar-domínios-na-allowlist). O "host" do distrobox (`/run/host`, `distrobox-host-exec`) é o container do sandbox, não a sua máquina.
+Os distroboxes ficam no volume `podman-storage` e sobrevivem à recriação do sandbox. Eles herdam a rede do sandbox, portanto também só saem pelo proxy: o `sudo` preserva as variáveis de proxy, e repositórios de pacotes públicos funcionam normalmente (mirrors na rede local, não). O "host" do distrobox (`/run/host`, `distrobox-host-exec`) é o container do sandbox, não a sua máquina.
 
 ## Aplicativos gráficos
 
@@ -290,56 +297,38 @@ APP_PORT=8080 ./sandbox.sh ports
 # http://127.0.0.1:8080
 ```
 
-## Rede de saída e allowlist
+## Rede de saída
 
-O container do agente fica somente na rede interna `sandbox_internal`, sem rota padrão nem DNS externo. A única saída é o serviço `egress-proxy` (tinyproxy, container `sandbox-ai-egress`), que também está na rede `sandbox_egress` e encaminha apenas para os domínios de [`blackbox/config/egress/allowlist.txt`](blackbox/config/egress/allowlist.txt), e HTTPS somente na porta 443. `HTTP(S)_PROXY` já vem configurado, então `curl`, `git`, `npm`, `pip`, `cargo`, OpenCode e pulls do Podman aninhado funcionam sem ajuste; programas que ignoram o proxy simplesmente não têm rede. O `verify` confirma que não há rota direta, que um host fora da lista é negado e que um host liberado responde.
+O container do agente fica somente na rede interna `sandbox_internal`, sem rota padrão nem DNS externo. A única saída é o serviço `egress-proxy` (container `sandbox-ai-egress`), que também está na rede `sandbox_egress`. `HTTP(S)_PROXY` já vem configurado, então `curl`, `git`, `npm`, `pip`, `cargo`, OpenCode e pulls do Podman aninhado funcionam sem ajuste; programas que ignoram o proxy simplesmente não têm rede.
 
-A lista já inclui os principais provedores usados pelo `/connect` do OpenCode: OpenCode Zen, Anthropic, OpenAI (inclusive login ChatGPT), Azure OpenAI, Google Gemini, GitHub Copilot, OpenRouter, Groq, Together, Fireworks, Cerebras, Hugging Face, Mistral, DeepSeek, xAI, Z.ai, Cohere e Moonshot/Kimi (inclusive o plano Kimi For Coding). **AWS Bedrock e Google Vertex AI ficam de fora**, porque exigiriam liberar `amazonaws.com` ou `googleapis.com` inteiros; libere-os conscientemente se precisar. Modelos locais no host (Ollama, LM Studio) também não são alcançáveis, pois a rede interna não tem rota para o host. Cada provedor liberado é um destino possível para dados, então remova os que você não usa.
+O objetivo é que o agente acesse a internet, mas **não alcance o seu PC nem a rede local por nenhum caminho**. O proxy ([`blackbox/scripts/egress-proxy.py`](blackbox/scripts/egress-proxy.py)) libera a internet pública por IPv4 e nega:
 
-### Liberar domínios na allowlist
+| Liberado | Negado |
+|---|---|
+| Qualquer domínio ou IP que resolva **só** para endereços IPv4 públicos | Loopback (`127.0.0.0/8`, `::1`), redes privadas (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64/10`) |
+| HTTPS (`CONNECT`) na porta 443 e SSH na porta 22 | Link-local (`169.254/16`, `fe80::/10`): metadados de nuvem e o acesso do Podman ao host |
+| HTTP simples na porta 80 | IPv6 local (`fc00::/7`), multicast, faixas reservadas e de documentação |
+| | Os IPs e sub-redes IPv4 do próprio host, mesmo públicos (por exemplo, num servidor) |
+| | Todo IPv6: o PC e os aparelhos da LAN costumam ter IPv6 público, indistinguível de um servidor na internet |
+| | Qualquer outra porta (SMTP, bancos de dados, SMB etc.) |
 
-A lista fica dentro da imagem, então editar o arquivo só tem efeito depois de um novo build.
+As redes do host são lidas com `ip addr` a cada `./sandbox.sh up`/`shell`/`ai` e passadas ao proxy (`EGRESS_DENY`); se o host mudar de rede, o proxy é recriado no próximo comando, e o `validate` (I-35) acusa uma lista desatualizada. Sites que só têm IPv6 não funcionam; praticamente toda a internet ainda responde por IPv4.
 
-**1. Descubra qual domínio foi negado:**
+Como funciona: para cada pedido o proxy resolve o nome **uma vez**, recusa se **qualquer** endereço retornado não for público e conecta no IP já verificado. Assim não passam IPs literais privados, nomes que apontam para a LAN (`localhost`, `host.containers.internal`, nomes de outros containers) nem truques de DNS rebinding. Consequências:
 
-```bash
-podman logs sandbox-ai-egress 2>&1 | grep 'filtered domain'
-# NOTICE ... Proxying refused on filtered domain "registry.terraform.io"
-```
+- o host, o roteador, a impressora, o NAS e outros containers **não** são alcançáveis, nem modelos locais no host (Ollama, LM Studio); o `validate` (I-36) testa, de dentro do sandbox, cada endereço do host;
+- SSH na porta 22 funciona: o `ssh` do sandbox já usa o proxy (`ProxyCommand` com `ncat` em `/etc/ssh/ssh_config.d/40-sandbox-proxy.conf`), então `git clone git@github.com:...` funciona com uma chave criada **dentro** do sandbox (as do host não são montadas). SSH em outras portas não passa;
+- toda a internet pública também é um destino possível para dados: código comprometido pode enviá-los para qualquer servidor. Use credenciais de escopo mínimo.
 
-**2. Acrescente uma linha** em `blackbox/config/egress/allowlist.txt`, no formato `(^|\.)dominio\.tld$`, de preferência num grupo com comentário:
-
-```text
-# Terraform
-(^|\.)terraform\.io$
-```
-
-- `(^|\.)` libera o domínio e todos os subdomínios (`registry.terraform.io`, `releases.terraform.io`), mas não `outroterraform.io`.
-- Escape os pontos com `\.`.
-- O `$` no fim é obrigatório. Sem ele, `terraform.io.site-malicioso.com` também passaria.
-
-**3. Reconstrua e aplique:**
+Para ver o que foi liberado ou negado:
 
 ```bash
-./sandbox.sh build
-./sandbox.sh up          # recria o proxy com a nova política
-./sandbox.sh validate
+podman logs sandbox-ai-egress 2>&1 | grep -E '^(ALLOW|DENY|FAIL)'
+# ALLOW 10.89.0.2 CONNECT registry.npmjs.org:443
+# DENY 10.89.0.2 CONNECT 192.168.0.10:443 192.168.0.10 resolve para endereço não público 192.168.0.10
 ```
 
-**4. Teste de dentro do sandbox:**
-
-```bash
-./sandbox.sh exec curl -sS -o /dev/null -w '%{http_code}\n' https://registry.terraform.io
-```
-
-Qualquer código HTTP, mesmo 403 ou 404, quer dizer que o proxy deixou passar. Se o domínio continuar bloqueado, o `curl` falha com `CONNECT tunnel failed`.
-
-Cuidados:
-
-- O `validate` aceita apenas linhas nesse formato (checagem S-06). Uma regra genérica como `.*`, ou uma sem o `$` no fim, é recusada de propósito.
-- O proxy só abre HTTPS na porta 443. Um serviço em outra porta, como SSH na 22 para `git@github.com`, não passa adicionando o domínio; para o Git, use a URL `https://`.
-- Libere só o necessário. Todo domínio da lista também é um lugar para onde código comprometido poderia enviar dados.
-- Gerenciadores de pacotes às vezes baixam de mirrors com outros nomes. Se o `dnf` ou o `apt` de um distrobox falhar, repita o passo 1 para descobrir quais hosts liberar.
+De dentro do sandbox, um destino negado aparece como `CONNECT tunnel failed, response 403` no `curl`. O `verify` confirma que não há rota direta, que hosts públicos respondem que SSH na 22 chega ao GitHub e que endereços locais e outras portas são negados. Após alterar o proxy, rode `./sandbox.sh build`, `./sandbox.sh up` e `./sandbox.sh validate`.
 
 ## Persistência e recriação
 
@@ -405,7 +394,7 @@ Se você é um agente lendo este repositório, siga esta ordem:
 | Imagem e pacotes instalados | `blackbox/Containerfile` |
 | Container, mounts, rede e volumes | `blackbox/compose.yaml` |
 | GUI, áudio, GPU e portas | `blackbox/compose.<perfil>.yaml` e `blackbox/docs/GUI.md` |
-| Allowlist de rede | `blackbox/config/egress/allowlist.txt` |
+| Proxy de saída (só IPs públicos) | `blackbox/scripts/egress-proxy.py` |
 | Testes do ambiente | `blackbox/scripts/verify.sh` (dentro do container) |
 | Contrato de saúde e isolamento | `blackbox/scripts/validate.sh` (`./sandbox.sh validate`) |
 | Permissões do OpenCode | `blackbox/config/opencode/opencode.jsonc` e `blackbox/docs/OPENCODE.md` |

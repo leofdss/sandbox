@@ -38,6 +38,7 @@ RUN dnf -y install \
       mesa-libGL \
       mesa-vulkan-drivers \
       nano \
+      nmap-ncat \
       nodejs \
       npm \
       openssh-clients \
@@ -53,7 +54,6 @@ RUN dnf -y install \
       python3-pip \
       ripgrep \
       tar \
-      tinyproxy \
       unzip \
       util-linux \
       wayland-utils \
@@ -138,12 +138,12 @@ COPY --chmod=0644 docs/SECURITY.md /etc/opencode/instructions/SECURITY.md
 COPY --chmod=0644 .opencode/agents /etc/opencode/agents
 COPY --chmod=0644 .opencode/commands /etc/opencode/commands
 COPY --chmod=0644 config/gitconfig /etc/gitconfig
+COPY --chmod=0644 config/ssh_config.conf /etc/ssh/ssh_config.d/40-sandbox-proxy.conf
 COPY --chmod=0644 config/bashrc.sh /etc/profile.d/sandbox.sh
 COPY --chmod=0644 config/sandbox.fish /etc/fish/conf.d/sandbox.fish
-# Egress proxy policy, used by the separate egress-proxy service. Baked into
-# the image: edits in the agent container never reach the proxy container.
-COPY --chmod=0644 config/egress/tinyproxy.conf /etc/tinyproxy/sandbox.conf
-COPY --chmod=0644 config/egress/allowlist.txt /etc/tinyproxy/allowlist.txt
+# Egress proxy (public IPs only), run by the separate egress-proxy service.
+# Baked into the image: edits in the agent container never reach the proxy.
+COPY --chmod=0755 scripts/egress-proxy.py /usr/local/libexec/sandbox/egress-proxy
 
 ENV HOME=/home/podman \
     XDG_CONFIG_HOME=/home/podman/.config \

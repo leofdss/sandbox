@@ -2,7 +2,7 @@
 
 Esta pasta contém o **ambiente** do Blackbox AI Sandbox: imagem, Compose, scripts e documentação técnica. Ela não é montada no container.
 
-O guia completo (visão geral, instalação, comandos, allowlist, shell, distrobox, GUI e persistência) está no [README principal](../README.md). Nesta pasta, use `./sandbox <comando>`, equivalente a `./sandbox.sh <comando>` na raiz.
+O guia completo (visão geral, instalação, comandos, rede de saída, shell, distrobox, GUI e persistência) está no [README principal](../README.md). Nesta pasta, use `./sandbox <comando>`, equivalente a `./sandbox.sh <comando>` na raiz.
 
 | Para | Leia |
 |---|---|

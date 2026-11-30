@@ -47,21 +47,40 @@ if timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then
     exit 1
 fi
 printf 'direct TCP egress: blocked\n'
-# Through the proxy: allowlisted host works, other hosts and ports do not.
+# Through the proxy: any public IPv4 host works (HTTPS and SSH); local
+# destinations (loopback, private ranges, link-local, container names), IPv6
+# (the host and LAN often have public IPv6) and other ports do not.
 # No -f: any HTTP answer from the destination (even a 403 rate limit) proves
-# the tunnel opened; a proxy denial fails the CONNECT itself.
+# the tunnel opened; a proxy denial is a 403 on the CONNECT itself.
 timeout 20 curl -sS -o /dev/null https://api.github.com/zen
-printf 'allowlisted host via proxy: ok\n'
-if timeout 20 curl -sS -o /dev/null https://example.com 2>/dev/null; then
-    echo 'FAIL: non-allowlisted host reachable through the proxy' >&2
-    exit 1
-fi
-printf 'non-allowlisted host via proxy: denied\n'
-if timeout 20 curl -sS -o /dev/null https://github.com:22 2>/dev/null; then
-    echo 'FAIL: proxy tunnels to a non-TLS port' >&2
-    exit 1
-fi
-printf 'non-443 CONNECT via proxy: denied\n'
+timeout 20 curl -sS -o /dev/null https://example.com
+printf 'public hosts via proxy: ok\n'
+# SSH goes through the proxy via ProxyCommand (/etc/ssh/ssh_config.d).
+banner="$(timeout 20 ncat --recv-only --proxy egress-proxy:8888 --proxy-type http github.com 22 2>/dev/null | head -c 4 || true)"
+[[ "${banner}" == SSH- ]] || { echo 'FAIL: SSH (port 22) via proxy did not reach github.com' >&2; exit 1; }
+ssh -G github.com | grep -q '^proxycommand .*ncat --proxy egress-proxy:8888' \
+    || { echo 'FAIL: ssh is not configured to use the egress proxy' >&2; exit 1; }
+printf 'SSH via proxy: ok\n'
+# Only the proxy answers CONNECT, so its status is unambiguous: 403 = denied.
+connect_status() {
+    timeout 20 curl -s -o /dev/null --noproxy '' -x http://egress-proxy:8888 \
+        -w '%{http_connect}' "$1" 2>/dev/null || true
+}
+for target in https://10.0.0.1 https://172.16.0.1 https://192.168.0.1 \
+              https://169.254.169.254 https://127.0.0.1 'https://[::1]' \
+              'https://[::ffff:10.0.0.1]' 'https://[2606:4700:4700::1111]' \
+              https://localhost https://egress-proxy \
+              https://github.com:25; do
+    [[ "$(connect_status "${target}")" == 403 ]] \
+        || { echo "FAIL: proxy did not deny ${target}" >&2; exit 1; }
+done
+# The host alias may be absent from the proxy's /etc/hosts (502: no address);
+# when present it points to a local address and must be denied.
+case "$(connect_status https://host.containers.internal)" in
+    403|502) ;;
+    *) echo 'FAIL: proxy did not deny host.containers.internal' >&2; exit 1 ;;
+esac
+printf 'local network and other ports via proxy: denied\n'
 
 printf '%s\n' '== Nested rootless Podman =='
 test ! -e /run/user/1000/podman/podman.sock

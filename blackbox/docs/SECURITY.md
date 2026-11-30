@@ -2,9 +2,11 @@
 
 ## Objetivo de proteção
 
-O projeto reduz o impacto de erros, comandos destrutivos e dependências comprometidas durante desenvolvimento assistido por IA. Ele busca limitar acesso ao filesystem, ao motor de containers do host, a dispositivos e a credenciais.
+O propósito do projeto é executar agentes de IA e fazer experimentos sem prejudicar o computador onde eles rodam. O agente pode acessar a internet pública, mas não o PC: o acesso ao filesystem, ao motor de containers do host, a dispositivos, a credenciais e aos serviços do host e da rede local é bloqueado.
 
-Ele **não** promete conter um exploit de kernel, um adversário com controle total do host ou todo código deliberadamente hostil. Containers compartilham o kernel. Para execução de malware ou cargas de altíssimo risco, prefira uma VM, microVM ou hardware dedicado.
+**Modelo de ameaça: erro, não malícia.** O adversário considerado é um agente bem-intencionado que erra: roda um comando destrutivo, apaga o que não devia, instala algo indevido ou acessa um serviço local por engano. Só são usados agentes open source, com comunidade grande e boa reputação. Os controles fecham tudo o que um agente descuidado alcançaria por acidente; os limites listados em [Rede de saída](#rede-de-saída) e em [Riscos dos overlays de desktop](#riscos-dos-overlays-de-desktop) só seriam explorados por um agente deliberadamente hostil e são aceitos conscientemente. Ao propor endurecimentos, priorize o que reduz danos por erro; não troque usabilidade por defesa contra malícia sem pedido explícito.
+
+O projeto **não** promete conter um exploit de kernel, um adversário com controle total do host ou todo código deliberadamente hostil. Containers compartilham o kernel. Para execução de malware ou cargas de altíssimo risco, prefira uma VM, microVM ou hardware dedicado.
 
 ## Controles adotados
 
@@ -15,7 +17,7 @@ Ele **não** promete conter um exploit de kernel, um adversário com controle to
 | Containers | Podman aninhado com storage dedicado; nenhum socket do motor do host. |
 | Privilégios | Sem `--privileged`, `SYS_ADMIN` ou root como usuário de execução; `NET_RAW` removido. |
 | GUI | Wayland e mídia por overlays; somente sockets necessários; GPU opt-in. |
-| Rede | Nenhuma porta publicada por padrão; publicação explícita em loopback. Saída só via proxy com allowlist. |
+| Rede | Nenhuma porta publicada por padrão; publicação explícita em loopback. Saída só via proxy, somente para IPv4 público; IPs do host, rede local e IPv6 negados. |
 | Credenciais | Nenhuma variável de provedor herdada; volumes separados e `.env` no `.gitignore`. |
 | OpenCode | Servidor privado, shell com confirmação, leituras sensíveis negadas e push/sudo bloqueados. |
 | Supply chain | Digest multi-arquitetura da base e SHA-256 dos binários OpenCode. |
@@ -48,15 +50,18 @@ O seccomp externo bloqueia `sethostname`, e a configuração aninhada desativa c
 
 ### Rede de saída
 
-A rede externa é necessária para provedores de IA, Git e registros OCI. O container do agente não tem rota própria para fora: está numa rede interna do Podman e só alcança o `egress-proxy`, que libera os domínios de `config/egress/allowlist.txt` e túneis `CONNECT` apenas na porta 443. Isso vale também para binários que ignoram as regras do OpenCode, pois a contenção é de rede, não de configuração.
+A rede externa é necessária para provedores de IA, Git e registros OCI. O container do agente não tem rota própria para fora: está numa rede interna do Podman e só alcança o `egress-proxy`, que conecta somente em IPs públicos, com túneis `CONNECT` apenas nas portas 443 (TLS) e 22 (SSH) e HTTP simples apenas na 80. O `ssh` do container usa o proxy via `ProxyCommand`; chaves SSH do host continuam sem ser montadas. A saída é só IPv4: em IPv6 o PC e os aparelhos da LAN costumam ter endereços globais, indistinguíveis de servidores da internet. Os IPs e sub-redes IPv4 do próprio host (lidos com `ip addr` pelo `sandbox` e passados em `EGRESS_DENY`) também são negados, mesmo quando públicos. O proxy resolve o nome uma vez, recusa o pedido se qualquer endereço retornado for loopback, privado (RFC 1918), CGNAT, link-local (metadados de nuvem e o acesso do Podman ao host), IPv6 local, multicast ou reservado (inclusive IPv4 embutido em IPv6) e conecta no IP já verificado, o que impede DNS rebinding. Isso vale também para binários que ignoram as regras do OpenCode, pois a contenção é de rede, não de configuração.
 
 Limites que permanecem:
 
-- domínios liberados continuam podendo receber dados (por exemplo, um gist no GitHub ou um pacote publicado num registro);
-- o filtro compara o nome do host; o conteúdo HTTPS não é inspecionado;
+- **toda a internet pública** pode receber dados: não há lista de domínios, então código comprometido pode exfiltrar para qualquer servidor público;
+- o IP público do **roteador** (WAN) não é conhecido pelo host e é liberado como qualquer IP público: num roteador com NAT loopback, ele pode encaminhar de volta para portas redirecionadas ao PC (port forwarding) ou expor a página de administração;
+- no WSL2 em modo NAT, um IPv4 público atribuído diretamente ao Windows não aparece no `ip addr` do WSL e não entra em `EGRESS_DENY`;
+- se o host mudar de rede com o sandbox em execução, a lista de redes do host só é atualizada no próximo comando do `sandbox` (o `validate` acusa com I-35);
+- o conteúdo HTTPS não é inspecionado;
 - o proxy aceita qualquer cliente das redes privadas do Podman, então outros containers do mesmo usuário ligados à rede interna também podem usá-lo.
 
-Para projetos não confiáveis, reduza a allowlist ao mínimo, use credenciais de escopo mínimo e uma conta de usuário dedicada.
+Para projetos não confiáveis, use credenciais de escopo mínimo, uma conta de usuário dedicada e, se precisar limitar destinos, uma VM ou firewall externo.
 
 ## O que o socket do host evitaria expor
 

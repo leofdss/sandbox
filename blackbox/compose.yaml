@@ -28,8 +28,8 @@ services:
       SANDBOX_PROFILE: ${SANDBOX_PROFILE:-headless}
       TERM: xterm-256color
       COLORTERM: truecolor
-      # All outbound traffic goes through the allowlist proxy. Explicit values
-      # also override proxy variables Podman would copy from the host.
+      # All outbound traffic goes through the public-only egress proxy.
+      # Explicit values also override proxy variables copied from the host.
       HTTP_PROXY: http://egress-proxy:8888
       HTTPS_PROXY: http://egress-proxy:8888
       http_proxy: http://egress-proxy:8888
@@ -40,7 +40,7 @@ services:
       ai.sandbox.profile: ${SANDBOX_PROFILE:-headless}
       ai.sandbox.config-id: ${SANDBOX_CONFIG_ID:-unmanaged}
       ai.sandbox.host-podman-socket: "not-mounted"
-      ai.sandbox.egress: "allowlist-proxy"
+      ai.sandbox.egress: "public-ip-proxy"
     networks:
       # Internal only: no default route, no external DNS. The proxy is the
       # single way out, so code that ignores HTTP(S)_PROXY has no egress.
@@ -86,8 +86,14 @@ services:
     container_name: ${SANDBOX_NAME:-sandbox-ai}-egress
     hostname: egress-proxy
     user: "1000:1000"
-    entrypoint: ["tinyproxy"]
-    command: ["-d", "-c", "/etc/tinyproxy/sandbox.conf"]
+    # Forwards only to public IPs (never host, LAN or containers); see
+    # scripts/egress-proxy.py. -I ignores PYTHON* variables and user site.
+    entrypoint: ["python3", "-I"]
+    command: ["/usr/local/libexec/sandbox/egress-proxy"]
+    environment:
+      # Host IPv4 addresses/subnets, filled in by ./sandbox (host_networks);
+      # denied on top of every non-public range.
+      EGRESS_DENY: ${SANDBOX_HOST_NETS:-}
     restart: "no"
     read_only: true
     tmpfs:

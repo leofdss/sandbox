@@ -132,25 +132,20 @@ s04() {
 }
 check S-04 'HTTP(S)_PROXY apontam para o egress-proxy' s04
 
-# S-05: a política do proxy é negar por padrão e tunelar só TLS.
+# S-05: o proxy só tunela SSH (22) e TLS (443) e só faz HTTP simples na porta
+# 80; outras portas abririam túneis para SMTP, SMB, bancos de dados etc.
 s05() {
-    local conf="${ROOT_DIR}/config/egress/tinyproxy.conf" c
-    c="$(code_lines "${conf}")"
-    grep -qx 'FilterDefaultDeny Yes' <<<"${c}" || { echo 'FilterDefaultDeny Yes ausente'; return 1; }
-    [[ "$(grep -c '^ConnectPort' <<<"${c}")" == 1 ]] && grep -qx 'ConnectPort 443' <<<"${c}" \
-        || { echo 'ConnectPort deve ser só 443'; return 1; }
-    ! grep -nE '^(Allow[[:space:]]+0\.0\.0\.0|Listen[[:space:]]+0\.0\.0\.0|Upstream|BasicAuth)' <<<"${c}"
+    local py="${ROOT_DIR}/scripts/egress-proxy.py"
+    grep -qx 'CONNECT_PORTS = frozenset({22, 443})' "${py}" || { echo 'CONNECT_PORTS deve ser só {22, 443}'; return 1; }
+    grep -qx 'HTTP_PORTS = frozenset({80})' "${py}" || { echo 'HTTP_PORTS deve ser só {80}'; return 1; }
 }
-check S-05 'tinyproxy: deny por padrão, CONNECT só 443, sem Allow 0.0.0.0/Upstream' s05
+check S-05 'egress-proxy: CONNECT só 22 e 443, HTTP só 80' s05
 
-# S-06: regra sem "$" no fim libera "github.com.atacante.tld"; ".*" libera tudo.
-s06() {
-    local bad
-    bad="$(code_lines "${ROOT_DIR}/config/egress/allowlist.txt" | sed '/^[[:space:]]*$/d' \
-        | grep -vE '^\(\^\|\\\.\)[a-z0-9-]+(\\\.[a-z0-9-]+)+\$$')"
-    [[ -z "${bad}" ]] || { printf 'regras fora do formato (^|\\.)dominio\\.tld$:\n%s\n' "${bad}"; return 1; }
-}
-check S-06 'allowlist: toda regra ancorada no formato (^|\.)dominio\.tld$' s06
+# S-06: o proxy libera a internet pública, nunca a rede local: loopback,
+# RFC 1918, CGNAT, link-local (metadados, host do pasta), ULA e IPv6 com IPv4
+# privado embutido são negados. O autoteste cobre a classificação.
+check S-06 'egress-proxy: autoteste nega destinos não públicos' \
+    python3 -I "${ROOT_DIR}/scripts/egress-proxy.py" --self-test
 
 # S-07: o proxy não pode herdar VOLUME graváveis/anônimos da imagem base.
 s07() {
@@ -164,6 +159,13 @@ s07() {
     done
 }
 check S-07 'egress-proxy read_only e com tmpfs sobre os VOLUME da imagem' s07
+
+# S-08: o proxy recebe as redes IPv4 do host (preenchidas pelo ./sandbox) para
+# negá-las mesmo quando são públicas, como num servidor.
+check S-08 'egress-proxy recebe EGRESS_DENY com as redes do host' \
+    bash -c 'code_lines() { sed -e "s/[[:space:]]#.*$//" -e "/^[[:space:]]*#/d" "$@"; }
+        code_lines "$1" | awk "/^  egress-proxy:/ {p=1; next} p && /^  [a-z]/ {p=0} p" \
+        | grep -qE "^[[:space:]]+EGRESS_DENY: \\$\\{SANDBOX_HOST_NETS:-\\}$"' _ "${ROOT_DIR}/compose.yaml"
 
 if [[ "${static_only}" == 1 ]]; then
     printf '\nresultado: %d passou, %d falhou, %d ignorado (modo --static)\n' "${passed}" "${failed}" "${skipped}"
@@ -199,16 +201,13 @@ for c in "${NAME}" "${PROXY_NAME}"; do
     fi
 done
 
-# H-05: a política lida pelo proxy é a do repositório (imagem não ficou velha).
+# H-05: o proxy em execução é o do repositório (imagem não ficou velha).
 h05() {
-    local f
-    for f in allowlist.txt:allowlist.txt tinyproxy.conf:sandbox.conf; do
-        cmp -s <(podman exec "${PROXY_NAME}" cat "/etc/tinyproxy/${f#*:}") \
-               "${ROOT_DIR}/config/egress/${f%%:*}" \
-            || { echo "/etc/tinyproxy/${f#*:} difere de config/egress/${f%%:*}; rode ./sandbox build"; return 1; }
-    done
+    cmp -s <(podman exec "${PROXY_NAME}" cat /usr/local/libexec/sandbox/egress-proxy) \
+           "${ROOT_DIR}/scripts/egress-proxy.py" \
+        || { echo 'egress-proxy da imagem difere de scripts/egress-proxy.py; rode ./sandbox build'; return 1; }
 }
-check H-05 'política do proxy igual a config/egress/' h05
+check H-05 'egress-proxy igual a scripts/egress-proxy.py' h05
 
 # H-06: testes funcionais dentro do agente (ferramentas, workspace, egress,
 # Podman aninhado). Ver scripts/verify.sh. VERIFY_PULL=0 evita download.
@@ -269,8 +268,8 @@ check I-06 'sem namespaces do host (net, pid, ipc, uts, user)' i06
 check I-07 'security_opt sem seccomp/apparmor unconfined' \
     bash -c '! grep -qiE "unconfined" <<<"$1"' _ "$(inspect "${NAME}" '{{json .HostConfig.SecurityOpt}}')"
 
-check I-08 'configuração gerenciada do OpenCode não é gravável pelo agente' \
-    in_dev '! test -w /etc/opencode && ! test -w /etc/opencode/opencode.jsonc && ! test -w /etc/tinyproxy/allowlist.txt'
+check I-08 'configuração do OpenCode e do proxy não é gravável pelo agente' \
+    in_dev '! test -w /etc/opencode && ! test -w /etc/opencode/opencode.jsonc && ! test -w /usr/local/libexec/sandbox/egress-proxy'
 
 # ---------------------------------------------------------------------------
 section 'Isolamento: arquivos, sockets e dispositivos'
@@ -385,6 +384,31 @@ check I-33 'proxy sem bind mounts nem volumes' \
 check I-34 'proxy com limites de PIDs e memória' \
     bash -c '[[ "$1" -gt 0 && "$2" -gt 0 ]]' _ \
     "$(inspect "${PROXY_NAME}" '{{.HostConfig.PidsLimit}}')" "$(inspect "${PROXY_NAME}" '{{.HostConfig.Memory}}')"
+
+# I-35: a lista de redes do host no proxy está atual (o host pode ter mudado
+# de rede ou de IP desde o último ./sandbox up).
+i35() {
+    local want got
+    want="$(ip -o -4 addr show scope global | awk '{print $4}' | sort -u | xargs)"
+    got="$(inspect "${PROXY_NAME}" '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^EGRESS_DENY=//p')"
+    [[ "${got}" == "${want}" ]] || { echo "proxy nega '${got}', host tem '${want}'; rode ./sandbox up"; return 1; }
+}
+check I-35 'proxy nega as redes IPv4 atuais do host' i35
+
+# I-36: o requisito central: o agente não alcança o PC por nenhum endereço
+# dele (IPv4 ou IPv6, privado ou público) através do proxy.
+i36() {
+    local addr url status bad=()
+    while read -r addr; do
+        [[ -n "${addr}" ]] || continue
+        url="https://${addr}"
+        [[ "${addr}" == *:* ]] && url="https://[${addr}]"
+        status="$(in_dev "curl -s -o /dev/null --noproxy '' -x http://egress-proxy:8888 -m 20 -w '%{http_connect}' '${url}' || true")"
+        [[ "${status}" == 403 ]] || bad+=("${addr} (CONNECT ${status:-sem resposta})")
+    done < <(ip -o addr show scope global | awk '{sub("/.*", "", $4); print $4}' | sort -u)
+    [[ "${#bad[@]}" == 0 ]] || { printf 'host alcançável pelo proxy: %s\n' "${bad[@]}"; return 1; }
+}
+check I-36 'agente não alcança nenhum endereço do host pelo proxy' i36
 
 # ---------------------------------------------------------------------------
 printf '\nresultado: %d passou, %d falhou, %d ignorado\n' "${passed}" "${failed}" "${skipped}"
