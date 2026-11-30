@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-cd "${ROOT_DIR}"
+# Resolve symlinks so the command can be linked into PATH (~/.local/bin).
+ROOT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)"
+REPO_DIR="$(dirname -- "${ROOT_DIR}")"
+PROJECTS_DIR="${REPO_DIR}/sandbox"
+
+# Built locally from the Containerfile; rebuilds are detected by image ID, so
+# the tag does not follow the version of any tool inside the image.
+IMAGE="localhost/sandbox-ai:local"
+LIBEXEC=/usr/local/libexec/sandbox
+HOME_VOLUME=sandbox_home
+SNAPSHOT_VOLUME=sandbox_snapshots
 
 # Read only the simple KEY=VALUE settings understood by this wrapper. Unlike
 # "source .env", this never executes the file as shell code. Real environment
-# variables take precedence; relative workspaces are resolved from ROOT_DIR.
+# variables take precedence.
 if [[ -f "${ROOT_DIR}/.env" ]]; then
     # "|| -n key" keeps a final line without newline; CRLF and surrounding
     # quotes are stripped so files edited on Windows or quoted values work.
@@ -16,9 +25,15 @@ if [[ -f "${ROOT_DIR}/.env" ]]; then
             value="${BASH_REMATCH[1]}"
         fi
         case "${key}" in
-            SANDBOX_NAME|WORKSPACE_DIR|SANDBOX_PIDS_LIMIT|APP_PORT|DRI_DEVICE)
+            SANDBOX_NAME|WORKSPACE_DIR|SANDBOX_MEMORY|SANDBOX_CPUS|SANDBOX_PIDS_LIMIT|SANDBOX_SNAPSHOT_KEEP|APP_PORT|DRI_DEVICE)
                 if [[ ! -v "${key}" ]]; then
+                    # A relative workspace in .env is relative to this folder;
+                    # one given on the command line is relative to the caller.
+                    if [[ "${key}" == WORKSPACE_DIR && -n "${value}" && "${value}" != /* ]]; then
+                        value="${ROOT_DIR}/${value}"
+                    fi
                     printf -v "${key}" '%s' "${value}"
+                    # shellcheck disable=SC2163  # exports the variable named by key
                     export "${key}"
                 fi
                 ;;
@@ -26,33 +41,19 @@ if [[ -f "${ROOT_DIR}/.env" ]]; then
     done < "${ROOT_DIR}/.env"
 fi
 
-SERVICE="dev"
-NAME="${SANDBOX_NAME:-sandbox-ai}"
-PROXY_NAME="${NAME}-egress"
-export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-sandbox}"
-# Assign separately from export so a realpath failure is not masked. On
-# failure keep the unresolved path: need_host then reports it by name, and
-# commands such as down/status still work.
-WORKSPACE_DIR="${WORKSPACE_DIR:-${ROOT_DIR}/../sandbox}"
-if workspace_resolved="$(realpath -- "${WORKSPACE_DIR}" 2>/dev/null)"; then
-    WORKSPACE_DIR="${workspace_resolved}"
-fi
-export WORKSPACE_DIR
-export SANDBOX_NAME="${NAME}"
-
-# GUI mount variables are internal: only configure_gui may set them. Values
-# inherited from the host environment must not leak into the fingerprint.
-unset X11_DIR WAYLAND_DISPLAY_NAME XAUTHORITY_HOSTNAME \
-    HOST_WAYLAND_SOCKET HOST_PIPEWIRE_SOCKET HOST_PULSE_SOCKET HOST_XAUTHORITY_FILE
-
 usage() {
     cat <<'EOF'
-Uso: ./sandbox <comando> [opções]
+Uso: sandbox [-w PASTA] <comando> [opções]
 
-  build                    constrói a imagem fixada no Containerfile
+Cada projeto (pasta de workspace) tem o seu próprio sandbox. Sem -w, o
+workspace é: dentro deste repositório, o projeto de sandbox/ onde você está
+(ou o único que existir); fora dele, o projeto Git da pasta atual. Uma pasta
+que não é um projeto Git precisa ser indicada com -w.
+
+  build                    constrói a imagem
   up                       inicia o perfil headless
   shell                    abre fish + starship (reutiliza GUI/portas já em execução)
-  ai                       abre OpenCode V2 com servidor privado
+  ai                       abre o OpenCode com servidor privado
   run <prompt...>          executa um prompt não interativo no OpenCode
   exec <comando...>        executa no ambiente atual (headless ou GUI)
   gui [opções] [-- cmd]    inicia Wayland + áudio detectado e abre fish
@@ -61,18 +62,25 @@ Uso: ./sandbox <comando> [opções]
       --no-x11             não expõe a compatibilidade X11
       --no-audio           não expõe PipeWire/PulseAudio
   gui-verify [opções]      executa os testes de container e GUI
-  verify                   testa ferramentas, workspace e Podman aninhado
-  validate [--static]      valida saúde e isolamento (contrato do ambiente)
   ports                    inicia headless publicando APP_PORT em loopback
-  config                   mostra o Compose headless mesclado
-  status                   lista os serviços
+  verify                   testa ferramentas, workspace, rede e Podman aninhado
+  validate [--static]      valida saúde e isolamento (contrato do ambiente)
+  snapshot                 guarda agora uma cópia do workspace
+  snapshots                lista as cópias do workspace
+  restore [NOME] [--yes]   volta o workspace para uma cópia (padrão: a última)
+  status                   lista os sandboxes, o firewall e o uso de disco
   logs                     acompanha os logs
+  config                   mostra os argumentos do Podman para este workspace
   doctor                   diagnostica pré-requisitos do host
-  down                     para e remove o container (preserva volumes)
-  reset                    apaga também credenciais/cache/armazenamento
+  down [--all]             remove os containers (preserva volumes)
+  reset                    apaga também credenciais, HOME e armazenamento
   help                     mostra esta ajuda
 
-Variáveis: WORKSPACE_DIR, SANDBOX_NAME, APP_PORT, DRI_DEVICE, VERIFY_PULL.
+shell, ai, run e gui guardam um snapshot do workspace antes de começar.
+
+Variáveis (ambiente ou blackbox/.env): WORKSPACE_DIR, SANDBOX_NAME,
+SANDBOX_MEMORY, SANDBOX_CPUS, SANDBOX_PIDS_LIMIT, SANDBOX_SNAPSHOT_KEEP,
+APP_PORT, DRI_DEVICE. Só no ambiente: VERIFY_PULL.
 EOF
 }
 
@@ -81,42 +89,187 @@ die() {
     exit 1
 }
 
+note() {
+    printf 'sandbox: %s\n' "$*" >&2
+}
+
+# Every Podman call costs a few hundred milliseconds, so the host facts are
+# read once per run: "<rootless> <cgroup version> [<controllers>]".
+HOST_INFO=""
 need_host() {
+    [[ -z "${HOST_INFO}" ]] || return 0
     [[ "$(uname -s)" == "Linux" ]] || die "O modo sem VM adicional requer Linux ou WSL2."
     [[ "$(id -u)" -ne 0 ]] || die "Execute como usuário comum; o modo rootful não é suportado."
     command -v podman >/dev/null || die "Podman não encontrado no host."
-    command -v podman-compose >/dev/null || die "podman-compose não encontrado no host."
-    [[ "$(podman info --format '{{.Host.Security.Rootless}}')" == "true" ]] || \
-        die "O Podman do host precisa estar em modo rootless."
+    HOST_INFO="$(podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}')" \
+        || die "o Podman do host não respondeu (podman info)."
+    [[ "${HOST_INFO}" == "true "* ]] || die "O Podman do host precisa estar em modo rootless."
     [[ -c /dev/fuse ]] || die "/dev/fuse é necessário para o Podman aninhado."
-    command -v ip >/dev/null || die "iproute2 (comando ip) é necessário para negar as redes do host no proxy."
-    [[ -d "${WORKSPACE_DIR}" ]] || die "WORKSPACE_DIR não existe: ${WORKSPACE_DIR}"
+    command -v ip >/dev/null || die "iproute2 (comando ip) é necessário para negar as redes do host no firewall."
 }
 
-base_files=(-f "${ROOT_DIR}/compose.yaml")
-extra_files=()
+# ---------------------------------------------------------------------------
+# Workspace and instance
+# ---------------------------------------------------------------------------
+
+# Never mount something that contains the user's HOME, this repository's
+# environment or credentials: the workspace is all the agent can damage.
+check_workspace() {
+    local ws="$1" home sensitive slashes
+    home="$(realpath -- "${HOME}")"
+    [[ "${ws}" != *:* && "${ws}" != *$'\n'* ]] || die "o caminho do workspace não pode conter ':' nem quebra de linha: ${ws}"
+    # "/" and anything directly under it (/tmp, /home, /mnt, /etc...).
+    slashes="${ws//[^\/]/}"
+    [[ "${ws}" != "/" && "${#slashes}" -ge 2 ]] || die "workspace amplo demais: ${ws}"
+    case "${ws}/" in
+        /proc/*|/sys/*|/dev/*|/etc/*|/usr/*|/boot/*|/run/user/*)
+            die "o workspace não pode ser uma pasta do sistema: ${ws}" ;;
+    esac
+    # WSL: a whole Windows drive or a Windows user profile.
+    [[ ! "${ws}" =~ ^/mnt/[a-z](/Users(/[^/]+)?)?$ ]] \
+        || die "workspace amplo demais (unidade ou pasta de usuário do Windows): ${ws}"
+    [[ "${home}/" != "${ws}/"* ]] || die "workspace amplo demais (contém o seu HOME): ${ws}"
+    [[ "${ROOT_DIR}/" != "${ws}/"* ]] || die "o workspace contém o blackbox; o agente poderia reescrever o próprio sandbox: ${ws}"
+    [[ "${ws}/" != "${ROOT_DIR}/"* ]] || die "o workspace não pode ficar dentro de blackbox/: ${ws}"
+    # Neither inside nor around credentials and the Podman store (which
+    # holds the snapshots and the volumes of every sandbox).
+    for sensitive in .ssh .gnupg .config .aws .kube .docker .local/share/containers; do
+        sensitive="${home}/${sensitive}"
+        [[ "${ws}/" != "${sensitive}/"* && "${sensitive}/" != "${ws}/"* ]] \
+            || die "workspace sensível (fica dentro de ${sensitive} ou o contém): ${ws}"
+    done
+}
+
+# Workspace when none was given: the project of sandbox/ that contains the
+# current directory; outside this repository, the Git project that contains
+# the current directory; otherwise the only project in sandbox/ (or sandbox/
+# itself when it is empty). A folder that is not a Git project is never
+# picked silently: it may hold many projects (~/projects, a Windows drive).
+default_workspace() {
+    local cwd rel top
+    cwd="$(realpath -- "${PWD}")"
+    case "${cwd}/" in
+        "${PROJECTS_DIR}"/?*/*)
+            rel="${cwd#"${PROJECTS_DIR}/"}"
+            printf '%s\n' "${PROJECTS_DIR}/${rel%%/*}"
+            return
+            ;;
+        "${REPO_DIR}"/*) ;;
+        *)
+            # From a subfolder, the agent still needs the whole project (.git).
+            if top="$(git -C "${cwd}" rev-parse --show-toplevel 2>/dev/null)" && [[ -d "${top}" ]]; then
+                printf '%s\n' "${top}"
+                return
+            fi
+            {
+                printf 'sandbox: %s não é um projeto Git; não vou adivinhar o workspace.\n' "${cwd}"
+                printf 'Para usar esta pasta, confirme com: %s -w . <comando>\n' "$(basename -- "$0")"
+            } >&2
+            return 1
+            ;;
+    esac
+    local projects=() project
+    while IFS= read -r -d '' project; do
+        projects+=("${project}")
+    done < <(find "${PROJECTS_DIR}" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -print0 | sort -z)
+    case "${#projects[@]}" in
+        0) printf '%s\n' "${PROJECTS_DIR}" ;;
+        1) printf '%s\n' "${projects[0]}" ;;
+        *)
+            {
+                printf 'sandbox: há mais de um projeto em %s; escolha um:\n' "${PROJECTS_DIR}"
+                for project in "${projects[@]}"; do
+                    printf '    %s -w %q <comando>\n' "$0" "${project}"
+                done
+                printf 'ou entre na pasta do projeto antes de chamar o comando.\n'
+            } >&2
+            return 1
+            ;;
+    esac
+}
+
+INSTANCE=""
+resolve_workspace() {
+    [[ -z "${INSTANCE}" ]] || return 0
+    local requested="${WORKSPACE_DIR:-}" ws slug hash prefix="${SANDBOX_NAME:-sandbox}"
+    if [[ -z "${requested}" ]]; then
+        requested="$(default_workspace)" || exit 1
+    fi
+    ws="$(realpath -e -- "${requested}" 2>/dev/null)" && [[ -d "${ws}" ]] \
+        || die "o workspace não existe ou não é uma pasta: ${requested}"
+    check_workspace "${ws}"
+    [[ "${prefix}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || die "SANDBOX_NAME inválido: ${prefix}"
+
+    slug="$(basename -- "${ws}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//' | cut -c1-24)"
+    slug="${slug%-}"
+    hash="$(printf '%s' "${ws}" | sha256sum | cut -c1-8)"
+    WORKSPACE_DIR="${ws}"
+    INSTANCE="${slug:-workspace}-${hash}"
+    NAME="${prefix}-${INSTANCE}"
+    NET_NAME="${NAME}-net"
+    # Nested images, containers and distroboxes belong to one project: two
+    # sandboxes cannot share a Podman store while both are running.
+    STORAGE_VOLUME="sandbox_podman-storage_${INSTANCE}"
+}
+
+# ---------------------------------------------------------------------------
+# Containers
+# ---------------------------------------------------------------------------
+
 profile="headless"
+net_hostname="sandbox-ai"
+extra_net_args=()
+extra_dev_args=()
+bind_sources=()
 
-compose_base() {
-    podman-compose "${base_files[@]}" "$@"
+is_running() {
+    [[ "$(podman inspect --format '{{.State.Running}}' "$1" 2>/dev/null)" == "true" ]]
 }
 
-compose_all() {
-    podman-compose "${base_files[@]}" "${extra_files[@]}" "$@"
+# State of both containers of the instance, read with a single Podman call
+# and at most once per run.
+STATE_READ=0
+read_state() {
+    [[ "${STATE_READ}" == 0 ]] || return 0
+    STATE_READ=1
+    DEV_RUNNING="" DEV_CONFIG="" DEV_PROFILE="" DEV_IMAGE=""
+    NET_RUNNING="" NET_CONFIG="" INSTANCE_EXISTS=0
+    local name running config prof image
+    while IFS='|' read -r name running config prof image; do
+        INSTANCE_EXISTS=1
+        if [[ "${name}" == "${NAME}" ]]; then
+            DEV_RUNNING="${running}" DEV_CONFIG="${config}" DEV_PROFILE="${prof}" DEV_IMAGE="${image}"
+        elif [[ "${name}" == "${NET_NAME}" ]]; then
+            NET_RUNNING="${running}" NET_CONFIG="${config}"
+        fi
+    done < <(podman container inspect --format \
+        '{{.Name}}|{{.State.Running}}|{{index .Config.Labels "ai.sandbox.config-id"}}|{{index .Config.Labels "ai.sandbox.profile"}}|{{.Image}}' \
+        "${NAME}" "${NET_NAME}" 2>/dev/null || true)
 }
 
-container_exists() {
-    podman container exists "${NAME}"
+# The agent container depends on the network container: remove it first.
+remove_instance() {
+    podman rm -f -v -t 2 --ignore "${NAME}" >/dev/null
+    podman rm -f -v -t 2 --ignore "${NET_NAME}" >/dev/null
 }
 
-# Without the proxy the agent has no network at all (fail closed), so a
-# sandbox whose proxy stopped is recreated instead of being reused.
-proxy_running() {
-    [[ "$(podman inspect --format '{{.State.Running}}' "${PROXY_NAME}" 2>/dev/null)" == "true" ]]
+build_image() {
+    podman build --tag "${IMAGE}" --file "${ROOT_DIR}/Containerfile" "$@" "${ROOT_DIR}"
+}
+
+# Building here only happens on the first start. Later rebuilds are
+# deliberate (./sandbox build) and are detected through the image ID.
+IMAGE_ID=""
+ensure_image() {
+    [[ -z "${IMAGE_ID}" ]] || return 0
+    if ! IMAGE_ID="$(podman image inspect "${IMAGE}" --format '{{.Id}}' 2>/dev/null)"; then
+        build_image
+        IMAGE_ID="$(podman image inspect "${IMAGE}" --format '{{.Id}}')"
+    fi
 }
 
 # IPv4 addresses of the host with their subnets (e.g. 203.0.113.7/24). The
-# egress proxy denies them on top of every non-public range, so a host with a
+# firewall denies them on top of every non-public range, so a host with a
 # public IP (a server) and its neighbours stay unreachable from the sandbox.
 host_networks() {
     local nets
@@ -125,133 +278,295 @@ host_networks() {
     printf '%s' "${nets}"
 }
 
-current_profile() {
-    podman inspect --format '{{ index .Config.Labels "ai.sandbox.profile" }}' "${NAME}" 2>/dev/null || true
+# A runaway build must not freeze the host: by default the sandbox gets 75%
+# of the RAM and all CPUs but one. Needs cgroup v2 with the memory and cpu
+# controllers delegated to the user; without them only pids_limit applies.
+has_controller() {
+    # "true v2 [cpu memory pids]" -> " v2  cpu memory pids  "
+    local cgroups="${HOST_INFO#* }"
+    cgroups=" ${cgroups//[][]/ } "
+    [[ "${cgroups}" == " v2 "* && "${cgroups}" == *" $1 "* ]]
 }
 
-current_config_id() {
-    podman inspect --format '{{ index .Config.Labels "ai.sandbox.config-id" }}' "${NAME}" 2>/dev/null || true
+default_memory() {
+    awk '$1 == "MemTotal:" { printf "%dm\n", $2 * 0.75 / 1024 }' /proc/meminfo
+}
+
+default_cpus() {
+    local count
+    count="$(nproc)"
+    if [[ "${count}" -gt 1 ]]; then
+        count=$((count - 1))
+    fi
+    printf '%s\n' "${count}"
+}
+
+# Sets net_args and dev_args for the current workspace and profile.
+assemble() {
+    local memory="${SANDBOX_MEMORY-$(default_memory)}" cpus="${SANDBOX_CPUS-$(default_cpus)}"
+    local net_limits=() dev_limits=()
+    # "0" or an empty value turns a limit off; a missing controller is
+    # reported when the containers are created.
+    limits_missing=""
+    if has_controller memory; then
+        net_limits=(--memory 64m)
+        [[ -z "${memory}" || "${memory}" == 0 ]] || dev_limits+=(--memory "${memory}")
+    else
+        limits_missing="memória"
+    fi
+    if has_controller cpu; then
+        [[ -z "${cpus}" || "${cpus}" == 0 ]] || dev_limits+=(--cpus "${cpus}")
+    else
+        limits_missing+="${limits_missing:+ e }CPU"
+    fi
+
+    # Owner of the network namespace. Its only job is to load the egress
+    # firewall (scripts/netfilter.sh) before the agent container joins:
+    # NET_ADMIN over its own namespace, nothing mounted, read-only, no ports.
+    net_args=(
+        --name "${NET_NAME}"
+        --hostname "${net_hostname}"
+        --network pasta:--ipv4-only
+        --user 0:0
+        --cap-drop ALL
+        --cap-add NET_ADMIN
+        # The base image asks for its default capabilities through this
+        # label; without the override Podman logs an error on --cap-drop ALL.
+        --label io.containers.capabilities=NET_ADMIN
+        --read-only
+        --image-volume ignore
+        --security-opt no-new-privileges
+        --init
+        --pids-limit 64
+        "${net_limits[@]}"
+        # Inside this namespace nothing is exposed to the host, so servers of
+        # the agent and of nested containers (nginx, httpd) may use ports
+        # below 1024 as they do by default.
+        --sysctl net.ipv4.ip_unprivileged_port_start=0
+        --label ai.sandbox.role=net
+        --label "ai.sandbox.instance=${INSTANCE}"
+        --label "ai.sandbox.workspace=${WORKSPACE_DIR}"
+        --label "ai.sandbox.profile=${profile}"
+        --health-cmd "${LIBEXEC}/netfilter healthy"
+        --health-interval 60s
+        --health-timeout 5s
+        --health-retries 3
+        --health-start-period 5s
+        --entrypoint "${LIBEXEC}/netfilter"
+        "${extra_net_args[@]}"
+    )
+
+    # shellcheck disable=SC2054  # commas belong to option values
+    dev_args=(
+        --name "${NAME}"
+        # No network of its own: the agent lives in the firewalled namespace.
+        --network "container:${NET_NAME}"
+        --uts "container:${NET_NAME}"
+        --user 1000:1000
+        # Map whichever host UID/GID invokes Podman to the unprivileged user 1000.
+        --userns keep-id:uid=1000,gid=1000
+        --init
+        --workdir /workspace
+        # Host proxy variables usually point to local addresses, which the
+        # firewall rejects.
+        --http-proxy=false
+        --env HOME=/home/podman
+        --env XDG_CONFIG_HOME=/home/podman/.config
+        --env XDG_DATA_HOME=/home/podman/.local/share
+        --env XDG_CACHE_HOME=/home/podman/.cache
+        --env XDG_RUNTIME_DIR=/run/user/1000
+        --env "SANDBOX_PROFILE=${profile}"
+        --env TERM=xterm-256color
+        --env COLORTERM=truecolor
+        --label ai.sandbox.role=dev
+        --label "ai.sandbox.instance=${INSTANCE}"
+        --label "ai.sandbox.workspace=${WORKSPACE_DIR}"
+        --label "ai.sandbox.profile=${profile}"
+        # Only the selected project is visible; no host HOME, SSH agent or
+        # host Podman socket is mounted. Z relabels only on SELinux hosts.
+        --volume "${WORKSPACE_DIR}:/workspace:Z"
+        # The whole HOME persists (SSH keys, Git identity, toolchains, other
+        # agents); the OpenCode volumes keep their names from older versions.
+        --volume "${HOME_VOLUME}:/home/podman"
+        --volume sandbox_opencode-config:/home/podman/.config/opencode
+        --volume sandbox_opencode-data:/home/podman/.local/share/opencode
+        --volume sandbox_opencode-cache:/home/podman/.cache/opencode
+        --volume "${STORAGE_VOLUME}:/home/podman/.local/share/containers"
+        # Cover the two remaining VOLUME declarations of the base image so
+        # recreating the sandbox does not leak anonymous volumes. Rootful
+        # Podman is unsupported; rootless storage is the named volume above.
+        --tmpfs /var/lib/containers:rw,nosuid,nodev,size=64m,mode=1777
+        --tmpfs /var/tmp:rw,nosuid,nodev,size=2g,mode=1777
+        # Needed by fuse-overlayfs for nested Podman; no /dev/dri or /dev/snd.
+        --device /dev/fuse:/dev/fuse:rwm
+        # Required by nested Podman on SELinux hosts. This does not disable
+        # SELinux on the host; see docs/SECURITY.md for the trade-off.
+        --security-opt label=disable
+        --cap-drop NET_RAW
+        --pids-limit "${SANDBOX_PIDS_LIMIT:-2048}"
+        "${dev_limits[@]}"
+        --health-cmd /usr/local/bin/sandbox-healthcheck
+        --health-interval 60s
+        --health-timeout 15s
+        --health-retries 3
+        --health-start-period 30s
+        "${extra_dev_args[@]}"
+    )
+}
+
+# Identifies everything that requires recreating the containers: arguments,
+# image and the inodes of bind-mounted paths (a replaced socket or Xauthority
+# file needs a fresh mount). The host networks are not part of it: the
+# firewall takes a new list without restarting anything.
+config_id() {
+    local source
+    {
+        printf '%s\n' "${net_args[@]}" -- "${dev_args[@]}" "${IMAGE_ID}"
+        for source in "${WORKSPACE_DIR}" "${bind_sources[@]}"; do
+            if [[ -e "${source}" ]]; then
+                stat -c '%n=%d:%i' "${source}"
+            fi
+        done
+    } | sha256sum | cut -d' ' -f1
+}
+
+wait_firewall() {
+    for _ in {1..50}; do
+        if podman exec "${NET_NAME}" "${LIBEXEC}/netfilter" healthy 2>/dev/null; then
+            return 0
+        fi
+        is_running "${NET_NAME}" || return 1
+        sleep 0.2
+    done
+    return 1
+}
+
+# Before every session on a running sandbox: the firewall confirms that its
+# rules are loaded and reloads them in place, without restarting anything,
+# when the host changed network (Wi-Fi, VPN, Docker).
+refresh_host_networks() {
+    local nets
+    nets="$(host_networks)"
+    # shellcheck disable=SC2086  # one argument per network
+    podman exec "${NET_NAME}" "${LIBEXEC}/netfilter" sync ${nets} >/dev/null \
+        || die "o firewall de saída não respondeu; rode 'down' e tente de novo."
 }
 
 start() {
     need_host
-    export SANDBOX_PROFILE="${profile}"
-    SANDBOX_HOST_NETS="$(host_networks)"
-    export SANDBOX_HOST_NETS
+    resolve_workspace
+    ensure_image
+    assemble
+    local id nets
+    id="$(config_id)"
+    read_state
 
-    # Building here only happens on the first start. Later image rebuilds are
-    # deliberate (./sandbox build) and are detected through the image ID.
-    if ! podman image exists localhost/sandbox-ai:2.4.1; then
-        compose_all build
+    if [[ "${DEV_RUNNING}" == true && "${NET_RUNNING}" == true \
+          && "${DEV_CONFIG}" == "${id}" && "${NET_CONFIG}" == "${id}" ]]; then
+        refresh_host_networks
+        return
     fi
 
-    local config_files=("${ROOT_DIR}/compose.yaml")
-    local index
-    for ((index = 1; index < ${#extra_files[@]}; index += 2)); do
-        config_files+=("${extra_files[index]}")
-    done
-
-    # Only settings the selected profile actually uses enter the fingerprint;
-    # e.g. a new host DISPLAY must not recreate a headless container.
-    local fingerprint
-    local source_paths=("${WORKSPACE_DIR}")
-    fingerprint="$({
-        cat "${config_files[@]}"
-        printf 'WORKSPACE_DIR=%s\n' "${WORKSPACE_DIR}"
-        printf 'SANDBOX_PROFILE=%s\n' "${SANDBOX_PROFILE}"
-        printf 'SANDBOX_PIDS_LIMIT=%s\n' "${SANDBOX_PIDS_LIMIT:-2048}"
-        # A new host address (other network, new IP) recreates the proxy.
-        printf 'SANDBOX_HOST_NETS=%s\n' "${SANDBOX_HOST_NETS}"
-        if [[ "${profile}" == "headless-ports" ]]; then
-            printf 'APP_PORT=%s\n' "${APP_PORT:-}"
+    if [[ "${INSTANCE_EXISTS}" == 1 ]]; then
+        if [[ "${DEV_RUNNING}" == true ]]; then
+            note "recriando ${NAME} (configuração, imagem ou perfil mudou); sessões abertas nele serão encerradas."
         fi
-        if [[ "${profile}" == "gui-gpu" ]]; then
-            printf 'DRI_DEVICE=%s\n' "${DRI_DEVICE:-}"
-        fi
-        if [[ "${profile}" == gui* ]]; then
-            printf 'WAYLAND_DISPLAY_NAME=%s\n' "${WAYLAND_DISPLAY_NAME:-}"
-            printf 'X11_DIR=%s\n' "${X11_DIR:-}"
-            if [[ -n "${X11_DIR:-}" ]]; then
-                printf 'DISPLAY=%s\n' "${DISPLAY:-}"
-            fi
-            printf 'HOST_WAYLAND_SOCKET=%s\n' "${HOST_WAYLAND_SOCKET:-}"
-            printf 'HOST_PIPEWIRE_SOCKET=%s\n' "${HOST_PIPEWIRE_SOCKET:-}"
-            printf 'HOST_PULSE_SOCKET=%s\n' "${HOST_PULSE_SOCKET:-}"
-            printf 'HOST_XAUTHORITY_FILE=%s\n' "${HOST_XAUTHORITY_FILE:-}"
-            printf 'XAUTHORITY_HOSTNAME=%s\n' "${XAUTHORITY_HOSTNAME:-}"
-        fi
-        podman image inspect localhost/sandbox-ai:2.4.1 --format '{{.Id}}'
-    })"
-
-    if [[ "${profile}" == "gui-gpu" ]]; then
-        source_paths+=("${DRI_DEVICE:-}")
-    fi
-    if [[ "${profile}" == gui* ]]; then
-        source_paths+=(
-            "${X11_DIR:-}"
-            "${HOST_WAYLAND_SOCKET:-}"
-            "${HOST_PIPEWIRE_SOCKET:-}"
-            "${HOST_PULSE_SOCKET:-}"
-            "${HOST_XAUTHORITY_FILE:-}"
-        )
+        remove_instance
     fi
 
-    # A replaced socket or Xauthority inode also needs a fresh bind mount.
-    local source_path
-    for source_path in "${source_paths[@]}"; do
-        if [[ -n "${source_path}" && -e "${source_path}" ]]; then
-            fingerprint+="$(stat -c '%n=%d:%i' "${source_path}")"
-        fi
-    done
-    if [[ "${profile}" == "gui-wslg-gpu" ]]; then
-        fingerprint+="$(stat -c '%n=%d:%i' /dev/dxg /usr/lib/wsl)"
+    note "workspace ${WORKSPACE_DIR} -> ${NAME} (${profile})"
+    [[ -z "${limits_missing}" ]] \
+        || note "AVISO: sem limite de ${limits_missing} (cgroup v2 sem o controlador delegado ao usuário; veja 'doctor')."
+    nets="$(host_networks)"
+    # The agent container is only created after the rules are loaded. If the
+    # network container fails or dies, the agent has no network (fail closed).
+    # shellcheck disable=SC2086  # one argument per network
+    podman run -d "${net_args[@]}" --label "ai.sandbox.config-id=${id}" \
+        "${IMAGE}" run ${nets} >/dev/null
+    if ! wait_firewall; then
+        podman logs "${NET_NAME}" >&2 || true
+        remove_instance
+        die "o firewall de saída não carregou; o sandbox não foi iniciado."
     fi
-
-    export SANDBOX_CONFIG_ID="$(printf '%s' "${fingerprint}" | sha256sum | cut -d' ' -f1)"
-
-    if container_exists; then
-        local running
-        running="$(podman inspect --format '{{.State.Running}}' "${NAME}")"
-        if [[ "$(current_profile)" == "${profile}" ]] && \
-           [[ "$(current_config_id)" == "${SANDBOX_CONFIG_ID}" ]] && \
-           [[ "${running}" == "true" ]] && proxy_running; then
-            return
-        fi
-        if [[ "${running}" == "true" ]]; then
-            printf 'sandbox: recriando o container (perfil %s -> %s); sessões abertas nele serão encerradas.\n' \
-                "$(current_profile)" "${profile}" >&2
-        fi
-        # Changing config, workspace, sockets or devices requires recreation.
-        compose_base down >/dev/null 2>&1 || podman rm -f "${NAME}" "${PROXY_NAME}"
+    if ! podman run -d "${dev_args[@]}" --label "ai.sandbox.config-id=${id}" "${IMAGE}" >/dev/null; then
+        remove_instance
+        die "não foi possível criar o container ${NAME}."
     fi
-
-    compose_all up -d
-}
-
-current_workspace() {
-    podman inspect --format \
-        '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}' \
-        "${NAME}" 2>/dev/null || true
 }
 
 # For commands that only need a shell inside the sandbox (shell, ai, run,
-# verify, exec): reuse a running GUI/ports container instead of destroying it,
-# as long as it uses the current image and workspace. A headless container
-# goes through the full start() check, so config changes are still applied.
+# verify, exec): reuse a running GUI/ports sandbox of this workspace instead
+# of destroying it, as long as it uses the current image. A headless one goes
+# through the full start() check, so config changes are still applied.
 start_any() {
-    if container_exists && \
-       [[ "$(podman inspect --format '{{.State.Running}}' "${NAME}")" == "true" ]] && \
-       proxy_running && \
-       [[ "$(current_profile)" != "headless" ]] && \
-       [[ "$(current_workspace)" == "${WORKSPACE_DIR}" ]] && \
-       podman image exists localhost/sandbox-ai:2.4.1 && \
-       [[ "$(podman inspect --format '{{.Image}}' "${NAME}")" == \
-          "$(podman image inspect localhost/sandbox-ai:2.4.1 --format '{{.Id}}')" ]]; then
+    need_host
+    resolve_workspace
+    ensure_image
+    read_state
+    if [[ "${DEV_RUNNING}" == true && "${NET_RUNNING}" == true \
+          && "${DEV_PROFILE}" != headless && "${DEV_IMAGE}" == "${IMAGE_ID}" ]]; then
+        refresh_host_networks
         return
     fi
     profile="headless"
+    net_hostname="sandbox-ai"
+    extra_net_args=()
+    extra_dev_args=()
+    bind_sources=()
     start
 }
+
+# Runs a command in the agent container; a TTY only when there is one.
+in_sandbox() {
+    local flags=(-i)
+    if [[ -t 0 && -t 1 ]]; then
+        flags+=(-t)
+    fi
+    podman exec "${flags[@]}" "${NAME}" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Workspace snapshots
+# ---------------------------------------------------------------------------
+
+# Helper container without network. The snapshot volume is never mounted in
+# the agent container, so the agent cannot damage the copies.
+snapshot_helper() {
+    local mount="$1"
+    shift
+    podman run --rm --network none --read-only --image-volume ignore --user 0:0 \
+        --security-opt label=disable --security-opt no-new-privileges --pids-limit 256 \
+        --env "SNAPSHOT_WORKSPACE=${WORKSPACE_DIR}" \
+        --volume "${mount}" --volume "${SNAPSHOT_VOLUME}:/snap" \
+        --entrypoint "${LIBEXEC}/snapshot" "${IMAGE}" "$@"
+}
+
+snapshot_keep() {
+    local keep="${SANDBOX_SNAPSHOT_KEEP:-10}"
+    [[ "${keep}" =~ ^[0-9]+$ ]] || die "SANDBOX_SNAPSHOT_KEEP deve ser um número: ${keep}"
+    printf '%s\n' "$((10#${keep}))"
+}
+
+# snapshot_now KEEP [strict]. Names are UTC timestamps, so their order does
+# not depend on the time zone or on daylight saving changes. "strict" fails
+# instead of keeping a copy from which some file is missing.
+snapshot_now() {
+    snapshot_helper "${WORKSPACE_DIR}:/src:ro" create "${INSTANCE}" "$(date -u +%Y%m%d-%H%M%S)" "$1" "${2:-}"
+}
+
+# Before every session in which an agent (or you) may change the workspace.
+snapshot_auto() {
+    local keep
+    keep="$(snapshot_keep)"
+    if [[ "${keep}" -gt 0 ]]; then
+        snapshot_now "${keep}" >&2 \
+            || note "AVISO: o snapshot do workspace falhou; esta sessão não poderá ser desfeita com 'restore'."
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# GUI profile
+# ---------------------------------------------------------------------------
 
 canonical_socket() {
     local path="$1"
@@ -262,7 +577,7 @@ canonical_socket() {
 configure_gui() {
     local host_runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     local wayland_name="${WAYLAND_DISPLAY:-wayland-0}"
-    local wayland_source
+    local wayland_source socket
     local audio="yes"
     local x11="yes"
     local gpu=""
@@ -290,32 +605,49 @@ configure_gui() {
     else
         wayland_source="${host_runtime_dir}/${wayland_name}"
     fi
-    HOST_WAYLAND_SOCKET="$(canonical_socket "${wayland_source}")" || \
+    socket="$(canonical_socket "${wayland_source}")" || \
         die "Socket Wayland não encontrado: ${wayland_source}"
-    export HOST_WAYLAND_SOCKET
-    export WAYLAND_DISPLAY_NAME="${wayland_name}"
-    extra_files+=(-f "${ROOT_DIR}/compose.wayland.yaml")
+    # shellcheck disable=SC2054  # commas belong to option values
+    extra_dev_args+=(
+        --env "WAYLAND_DISPLAY=${wayland_name}"
+        --env "QT_QPA_PLATFORM=wayland;xcb"
+        --env GDK_BACKEND=wayland,x11
+        # A single socket, not the host's complete XDG_RUNTIME_DIR.
+        --volume "${socket}:/run/user/1000/${wayland_name}"
+    )
+    bind_sources+=("${socket}")
 
     if [[ "${x11}" == "yes" && -n "${DISPLAY:-}" ]]; then
+        local x11_dir
         if [[ -d /tmp/.X11-unix ]]; then
-            export X11_DIR=/tmp/.X11-unix
+            x11_dir=/tmp/.X11-unix
         elif [[ -d /mnt/wslg/.X11-unix ]]; then
-            export X11_DIR=/mnt/wslg/.X11-unix
+            x11_dir=/mnt/wslg/.X11-unix
         else
             die "DISPLAY está definido, mas o diretório X11 não foi encontrado."
         fi
-        export DISPLAY
-        extra_files+=(-f "${ROOT_DIR}/compose.x11.yaml")
+        extra_dev_args+=(
+            --env "DISPLAY=${DISPLAY}"
+            # Compatibility only. Prefer Wayland: X11 clients have weaker isolation.
+            --volume "${x11_dir}:/tmp/.X11-unix:ro"
+        )
+        bind_sources+=("${x11_dir}")
 
         local xauthority_file="${XAUTHORITY:-}"
         if [[ -z "${xauthority_file}" && -n "${HOME:-}" ]]; then
             xauthority_file="${HOME}/.Xauthority"
         fi
         if [[ -n "${xauthority_file}" && -f "${xauthority_file}" && -r "${xauthority_file}" ]]; then
-            HOST_XAUTHORITY_FILE="$(readlink -f -- "${xauthority_file}")"
-            export HOST_XAUTHORITY_FILE
-            export XAUTHORITY_HOSTNAME="$(hostname)"
-            extra_files+=(-f "${ROOT_DIR}/compose.xauthority.yaml")
+            xauthority_file="$(readlink -f -- "${xauthority_file}")"
+            # FamilyLocal cookies are looked up using the client's hostname.
+            net_hostname="$(hostname)"
+            extra_dev_args+=(
+                --env XAUTHORITY=/run/user/1000/.Xauthority
+                # Only the resolved cookie file, never the host HOME. Treat it
+                # as a session credential; use --no-x11 when it is not needed.
+                --volume "${xauthority_file}:/run/user/1000/.Xauthority:ro"
+            )
+            bind_sources+=("${xauthority_file}")
         elif [[ -n "${XAUTHORITY:-}" ]]; then
             die "XAUTHORITY não é legível: ${XAUTHORITY}. Corrija-o ou use --no-x11."
         fi
@@ -332,42 +664,119 @@ configure_gui() {
             pulse_candidate="${host_runtime_dir}/pulse/native"
         fi
 
-        if HOST_PIPEWIRE_SOCKET="$(canonical_socket "${pipewire_candidate}")"; then
-            export HOST_PIPEWIRE_SOCKET
-            extra_files+=(-f "${ROOT_DIR}/compose.pipewire.yaml")
-        elif HOST_PULSE_SOCKET="$(canonical_socket "${pulse_candidate}")"; then
-            export HOST_PULSE_SOCKET
-            extra_files+=(-f "${ROOT_DIR}/compose.pulse.yaml")
+        if socket="$(canonical_socket "${pipewire_candidate}")"; then
+            extra_dev_args+=(
+                --env PIPEWIRE_RUNTIME_DIR=/run/user/1000
+                --env PIPEWIRE_REMOTE=pipewire-0
+                # Audio/video access also may expose microphone/camera sources.
+                --volume "${socket}:/run/user/1000/pipewire-0"
+            )
+            bind_sources+=("${socket}")
+        elif socket="$(canonical_socket "${pulse_candidate}")"; then
+            extra_dev_args+=(
+                # Used by PipeWire's PulseAudio compatibility server and by WSLg.
+                --env PULSE_SERVER=unix:/run/user/1000/pulse/native
+                --volume "${socket}:/run/user/1000/pulse/native"
+            )
+            bind_sources+=("${socket}")
         else
-            printf 'sandbox: áudio não detectado; continuando somente com vídeo.\n' >&2
+            note "áudio não detectado; continuando somente com vídeo."
         fi
     fi
 
     case "${gpu}" in
         dri)
-            [[ -e "${DRI_DEVICE:-/dev/dri/renderD128}" ]] || die "Dispositivo DRI não encontrado."
-            export DRI_DEVICE="${DRI_DEVICE:-/dev/dri/renderD128}"
-            extra_files+=(-f "${ROOT_DIR}/compose.gpu.yaml")
+            local dri="${DRI_DEVICE:-/dev/dri/renderD128}"
+            [[ -e "${dri}" ]] || die "Dispositivo DRI não encontrado: ${dri}"
+            extra_dev_args+=(
+                # Preserve access to the render group on the host (requires crun).
+                --group-add keep-groups
+                # Only the render node, not the display-control card node.
+                --device "${dri}:/dev/dri/renderD128:rwm"
+            )
+            bind_sources+=("${dri}")
             profile="gui-gpu"
             ;;
         wslg)
             [[ -e /dev/dxg && -d /usr/lib/wsl ]] || die "vGPU do WSLg não encontrada."
-            extra_files+=(-f "${ROOT_DIR}/compose.wslg-gpu.yaml")
+            extra_dev_args+=(
+                --env LD_LIBRARY_PATH=/usr/lib/wsl/lib
+                --device /dev/dxg:/dev/dxg:rwm
+                --volume /usr/lib/wsl:/usr/lib/wsl:ro
+            )
+            bind_sources+=(/dev/dxg /usr/lib/wsl)
             profile="gui-wslg-gpu"
             ;;
         *) profile="gui" ;;
     esac
 }
 
+# ---------------------------------------------------------------------------
+# Status and diagnostics
+# ---------------------------------------------------------------------------
+
+show_status() {
+    local name state role prof ws found=0
+    while IFS='|' read -r name state role prof ws; do
+        [[ -n "${name}" ]] || continue
+        if [[ "${found}" == 0 ]]; then
+            printf '%-36s %-28s %-14s %s\n' SANDBOX ESTADO PERFIL WORKSPACE
+            found=1
+        fi
+        [[ "${role}" == dev ]] || continue
+        printf '%-36s %-28s %-14s %s\n' "${name}" "${state}" "${prof}" "${ws}"
+        if is_running "${name}-net"; then
+            # Counters in rule order: IPv6, host networks, other local ranges.
+            podman exec "${name}-net" "${LIBEXEC}/netfilter" status 2>/dev/null \
+                | awk '/counter packets/ { n[++i] = $(NF - 6) }
+                       END { if (i == 3) printf "    firewall: pacotes rejeitados para IPv6 %s, redes do host %s, rede local %s\n", n[1], n[2], n[3]
+                             else print "    firewall: sem resposta do container de rede" }' \
+                || true
+        else
+            printf '    firewall: container de rede parado (o sandbox está sem rede)\n'
+        fi
+    done < <(podman ps -a --filter label=ai.sandbox.instance \
+        --format '{{.Names}}|{{.Status}}|{{.Label "ai.sandbox.role"}}|{{.Label "ai.sandbox.profile"}}|{{.Label "ai.sandbox.workspace"}}')
+    [[ "${found}" == 1 ]] || printf 'nenhum sandbox criado\n'
+
+    # Workspace, volumes and snapshots share the host disk.
+    printf '\nDisco livre no armazenamento do Podman: %s\n' \
+        "$(df -h --output=avail,pcent "$(podman info --format '{{.Store.GraphRoot}}')" | tail -1 | awk '{print $1 " (" $2 " usado)"}')"
+    local volumes=() mounts=() volume
+    mapfile -t volumes < <(podman volume ls --format '{{.Name}}' | grep '^sandbox_' || true)
+    if [[ "${#volumes[@]}" -gt 0 ]]; then
+        for volume in "${volumes[@]}"; do
+            mounts+=("$(podman volume inspect --format '{{.Mountpoint}}' "${volume}")")
+        done
+        printf 'Volumes:\n'
+        # Files of nested containers belong to subordinate UIDs.
+        timeout 60 podman unshare du -sh -- "${mounts[@]}" 2>/dev/null \
+            | sed -E 's|^([^\t]+)\t.*/([^/]+)/_data$|    \1\t\2|' \
+            || printf '    (tamanho não calculado a tempo)\n'
+    fi
+}
+
 host_doctor() {
     printf 'host: %s %s\n' "$(uname -s)" "$(uname -m)"
     printf 'user: uid=%s gid=%s\n' "$(id -u)" "$(id -g)"
+    command -v podman >/dev/null || die "Podman não encontrado no host."
     printf 'podman: '; podman --version
-    printf 'compose: '; podman-compose --version
-    printf 'rootless: %s\n' "$(podman info --format '{{.Host.Security.Rootless}}')"
+    HOST_INFO="$(podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}')"
+    printf 'rootless: %s\n' "${HOST_INFO%% *}"
+    printf 'rede rootless: %s\n' "$(podman info --format '{{.Host.RootlessNetworkCmd}}')"
     printf '/dev/fuse: '; [[ -c /dev/fuse ]] && echo ok || echo ausente
-    printf 'redes do host negadas no proxy: %s\n' "$(host_networks 2>/dev/null || echo '?')"
-    printf 'workspace: %s\n' "${WORKSPACE_DIR}"
+    printf 'iproute2 (ip): '; command -v ip >/dev/null && echo ok || echo ausente
+    printf 'cgroups: %s\n' "${HOST_INFO#* }"
+    printf 'limite de memória: '
+    has_controller memory && echo "${SANDBOX_MEMORY-$(default_memory)}" \
+        || echo 'indisponível (cgroup v2 sem o controlador memory delegado)'
+    printf 'limite de CPUs: '
+    has_controller cpu && echo "${SANDBOX_CPUS-$(default_cpus)}" \
+        || echo 'indisponível (cgroup v2 sem o controlador cpu delegado)'
+    local nets
+    nets="$(host_networks 2>/dev/null)" || nets='?'
+    printf 'redes do host negadas no firewall: %s\n' "${nets}"
+    printf 'imagem %s: ' "${IMAGE}"; podman image exists "${IMAGE}" && echo ok || echo "ausente (rode build)"
     printf 'Wayland: '
     canonical_socket "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${WAYLAND_DISPLAY:-wayland-0}" || echo 'não detectado'
     printf 'PipeWire: '
@@ -377,6 +786,38 @@ host_doctor() {
     printf 'WSLg vGPU: '; [[ -e /dev/dxg ]] && echo ok || echo ausente
 }
 
+# Removes the containers of every instance, including the ones left by the
+# Compose-based versions of this project (services "dev" and "egress-proxy").
+remove_all() {
+    local filter names=() name
+    # Agent containers first (current, then legacy): each one depends on its
+    # network or proxy container, which carries only the role label.
+    for filter in ai.sandbox.role=dev ai.sandbox.egress ai.sandbox.role ai.sandbox.profile; do
+        mapfile -t names < <(podman ps -a --filter "label=${filter}" --format '{{.Names}}')
+        for name in "${names[@]}"; do
+            podman rm -f -v -t 2 --ignore "${name}" >/dev/null
+        done
+    done
+    podman network rm sandbox_internal sandbox_egress >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------------------
+
+while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+        -w|--workspace)
+            [[ "$#" -ge 2 ]] || die "$1 requer uma pasta."
+            WORKSPACE_DIR="$2"
+            shift 2
+            ;;
+        --workspace=*)
+            WORKSPACE_DIR="${1#--workspace=}"
+            shift
+            ;;
+        *) break ;;
+    esac
+done
+
 command_name="${1:-help}"
 if [[ "$#" -gt 0 ]]; then
     shift
@@ -385,83 +826,171 @@ fi
 case "${command_name}" in
     build)
         need_host
-        compose_base build "$@"
+        build_image "$@"
         ;;
     up)
-        profile="headless"
         start
         ;;
     shell)
         start_any
-        compose_base exec "${SERVICE}" fish --login
+        snapshot_auto
+        in_sandbox fish --login
         ;;
     ai)
         start_any
-        compose_base exec "${SERVICE}" opencode --standalone /workspace "$@"
+        snapshot_auto
+        in_sandbox opencode --standalone /workspace "$@"
         ;;
     run)
         start_any
-        compose_base exec -T "${SERVICE}" opencode run --standalone "$@"
+        snapshot_auto
+        podman exec -i "${NAME}" opencode run --standalone "$@"
         ;;
     exec)
+        [[ "$#" -gt 0 ]] || die "exec requer um comando."
         start_any
-        exec_tty=()
-        if [[ ! -t 0 || ! -t 1 ]]; then
-            exec_tty=(-T)
-        fi
-        compose_base exec "${exec_tty[@]}" "${SERVICE}" "$@"
+        in_sandbox "$@"
         ;;
     gui|gui-verify)
-        gui_command="${command_name}"
         configure_gui "$@"
         start
-        if [[ "${gui_command}" == "gui-verify" ]]; then
-            compose_all exec -T -e VERIFY_GUI=1 "${SERVICE}" sandbox-verify
-        elif [[ "${#GUI_ARGS[@]}" -gt 0 ]]; then
-            compose_all exec "${SERVICE}" "${GUI_ARGS[@]}"
+        if [[ "${command_name}" == "gui-verify" ]]; then
+            podman exec -e VERIFY_GUI=1 -e "VERIFY_PULL=${VERIFY_PULL:-1}" "${NAME}" sandbox-verify
         else
-            compose_all exec "${SERVICE}" fish --login
+            snapshot_auto
+            if [[ "${#GUI_ARGS[@]}" -gt 0 ]]; then
+                in_sandbox "${GUI_ARGS[@]}"
+            else
+                in_sandbox fish --login
+            fi
         fi
         ;;
     verify)
         start_any
-        compose_base exec -T "${SERVICE}" sandbox-verify "$@"
+        podman exec -e "VERIFY_PULL=${VERIFY_PULL:-1}" "${NAME}" sandbox-verify "$@"
         ;;
     validate)
         # --static checks only repository files and needs no containers.
-        if [[ "${1:-}" != "--static" ]]; then
-            start_any
+        if [[ "${1:-}" == "--static" ]]; then
+            exec "${ROOT_DIR}/scripts/validate.sh" "$@"
         fi
-        SANDBOX_NAME="${NAME}" "${ROOT_DIR}/scripts/validate.sh" "$@"
+        start_any
+        SANDBOX_DEV_CONTAINER="${NAME}" SANDBOX_NET_CONTAINER="${NET_NAME}" \
+            SANDBOX_IMAGE="${IMAGE}" SANDBOX_STORAGE_VOLUME="${STORAGE_VOLUME}" \
+            "${ROOT_DIR}/scripts/validate.sh" "$@"
         ;;
     ports)
+        port="${APP_PORT:-8080}"
+        [[ "${port}" =~ ^[0-9]+$ && "${port}" -ge 1 && "${port}" -le 65535 ]] || die "APP_PORT inválida: ${port}"
         profile="headless-ports"
-        extra_files+=(-f "${ROOT_DIR}/compose.ports.yaml")
+        # The network container owns the namespace, so it publishes the port.
+        # Loopback only unless remote access is explicitly wanted.
+        extra_net_args+=(--publish "127.0.0.1:${port}:${port}")
         start
         ;;
-    config)
-        podman-compose "${base_files[@]}" config
+    snapshot)
+        need_host
+        resolve_workspace
+        ensure_image
+        snapshot_now "$(snapshot_keep)"
+        ;;
+    snapshots)
+        need_host
+        resolve_workspace
+        ensure_image
+        printf 'Snapshots de %s (data e hora em UTC; o primeiro mostra o tamanho total e os demais, só o que mudou):\n' "${WORKSPACE_DIR}"
+        list="$(snapshot_helper "${WORKSPACE_DIR}:/src:ro" list "${INSTANCE}")"
+        if [[ -n "${list}" ]]; then
+            printf '%s\n' "${list}" | sed 's/^/    /'
+        else
+            printf '    nenhum\n'
+        fi
+        ;;
+    restore)
+        target=""
+        assume_yes=0
+        for arg in "$@"; do
+            case "${arg}" in
+                -y|--yes) assume_yes=1 ;;
+                -*) die "opção desconhecida: ${arg}" ;;
+                *) target="${arg}" ;;
+            esac
+        done
+        need_host
+        resolve_workspace
+        ensure_image
+        mapfile -t available < <(snapshot_helper "${WORKSPACE_DIR}:/src:ro" list "${INSTANCE}" | cut -f1)
+        [[ "${#available[@]}" -gt 0 ]] || die "nenhum snapshot para ${WORKSPACE_DIR}."
+        target="${target:-${available[-1]}}"
+        changes="$(snapshot_helper "${WORKSPACE_DIR}:/dst:ro" diff "${INSTANCE}" "${target}")" \
+            || die "não foi possível comparar com o snapshot ${target}."
+        if [[ -z "${changes}" ]]; then
+            note "o workspace já está idêntico ao snapshot ${target}. Para voltar mais, escolha outro em 'snapshots'."
+            exit 0
+        fi
+        removed="$(grep -c '^\*deleting' <<<"${changes}" || true)"
+        total="$(grep -c '' <<<"${changes}")"
+        printf 'Restaurar %s para o snapshot %s:\n' "${WORKSPACE_DIR}" "${target}"
+        printf '    itens que voltam ao estado do snapshot: %d; criados depois dele, que serão apagados: %d\n' \
+            "$((total - removed))" "${removed}"
+        sed -n '1,15p' <<<"${changes}" | sed -E 's/^\*deleting +/    apagar    /; t; s/^[^ ]+ +/    restaurar /'
+        [[ "${total}" -le 15 ]] || printf '    ... e mais %d\n' "$((total - 15))"
+        if [[ "${assume_yes}" != 1 ]]; then
+            read -r -p 'O estado atual será guardado antes. Continuar? [s/N] ' answer
+            [[ "${answer}" == [sSyY]* ]] || die "cancelado"
+        fi
+        # Keep the current state first, so the restore itself can be undone.
+        # Without a complete copy of it nothing is restored: the restore
+        # deletes what is not in the chosen snapshot.
+        snapshot_now 0 strict >&2 || die "não foi possível guardar o estado atual por inteiro; nada foi restaurado."
+        snapshot_helper "${WORKSPACE_DIR}:/dst" restore "${INSTANCE}" "${target}"
         ;;
     status)
-        compose_base ps "$@"
+        need_host
+        show_status
         ;;
     logs)
-        compose_base logs -f "$@"
+        need_host
+        resolve_workspace
+        podman logs -f --names "${NET_NAME}" "${NAME}"
+        ;;
+    config)
+        need_host
+        resolve_workspace
+        assemble
+        printf 'workspace: %s\ninstância: %s\nimagem: %s\n' "${WORKSPACE_DIR}" "${INSTANCE}" "${IMAGE}"
+        printf '\npodman run -d (rede):\n'
+        printf '    %s\n' "${net_args[@]}"
+        printf '\npodman run -d (agente):\n'
+        printf '    %s\n' "${dev_args[@]}"
         ;;
     doctor)
         host_doctor
         ;;
     down)
-        if [[ "$#" -gt 0 ]]; then
-            die "down não aceita argumentos. Para excluir volumes, use ./sandbox reset."
-        fi
-        compose_base down
+        case "${1:-}" in
+            --all)
+                remove_all
+                ;;
+            "")
+                resolve_workspace
+                remove_instance
+                ;;
+            *) die "down aceita somente --all. Para excluir volumes, use reset." ;;
+        esac
         ;;
     reset)
-        printf 'Isto apaga credenciais OpenCode, cache e TODOS os containers/imagens aninhados.\n' >&2
+        printf 'Isto apaga TODOS os sandboxes, as credenciais do OpenCode, o HOME persistente\n' >&2
+        printf 'e os containers/imagens aninhados de todos os projetos. Os workspaces e os\n' >&2
+        printf 'snapshots (volume %s) não são tocados.\n' "${SNAPSHOT_VOLUME}" >&2
         read -r -p 'Digite RESET para confirmar: ' answer
         [[ "${answer}" == "RESET" ]] || die "cancelado"
-        compose_base down -v "$@"
+        remove_all
+        mapfile -t volumes < <(podman volume ls --format '{{.Name}}' \
+            | grep -E '^sandbox_(home|opencode-(config|data|cache)|podman-storage(_.+)?)$' || true)
+        if [[ "${#volumes[@]}" -gt 0 ]]; then
+            podman volume rm "${volumes[@]}"
+        fi
         ;;
     help|-h|--help)
         usage

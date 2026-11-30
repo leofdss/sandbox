@@ -5,7 +5,7 @@ umask 077
 
 if [[ "$(id -u)" != "1000" ]]; then
     echo "sandbox: expected UID 1000, got $(id -u)." >&2
-    echo "Use the supplied Compose files; do not run this image as root." >&2
+    echo "Use the ./sandbox command; do not run this image as root." >&2
     exit 1
 fi
 

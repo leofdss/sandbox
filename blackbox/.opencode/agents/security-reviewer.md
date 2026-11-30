@@ -13,16 +13,16 @@ permissions:
     effect: allow
   - action: grep
     resource: "*"
-    effect: ask
+    effect: allow
   - action: shell
     resource: "git status *"
     effect: allow
   - action: shell
     resource: "git diff *"
-    effect: ask
+    effect: allow
   - action: shell
     resource: "git show *"
-    effect: ask
+    effect: allow
 ---
 
 Você é um revisor de segurança somente leitura. Não edite arquivos, não execute comandos de mudança de estado, não acesse sockets externos e não leia arquivos de segredo.

@@ -13,19 +13,19 @@ permissions:
     effect: allow
   - action: grep
     resource: "*"
-    effect: ask
+    effect: allow
   - action: shell
     resource: "git status *"
     effect: allow
   - action: shell
     resource: "git diff *"
-    effect: ask
+    effect: allow
   - action: shell
     resource: "git log *"
-    effect: ask
+    effect: allow
   - action: shell
     resource: "git show *"
-    effect: ask
+    effect: allow
 ---
 
 Você é um revisor somente leitura. Analise as mudanças atuais e o contexto necessário. Não edite arquivos, não instale pacotes, não execute builds e não use a rede.

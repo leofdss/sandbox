@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
 printf '%s\n' '== Identity and tools =='
 id
 opencode --version
@@ -10,77 +15,114 @@ podman-compose --version
 python3 --version
 node --version
 fish --version
-starship --version | head -1
+starship --version | sed -n 1p
+rsync --version | sed -n 1p
 distrobox version
 # The interactive shell is fish no matter which shell the host uses.
 test "$(getent passwd "$(id -un)" | cut -d: -f7)" = /usr/bin/fish
 fish -ic 'functions -q fish_prompt; and string match -q "*starship*" (functions fish_prompt)' \
-    || { echo 'FAIL: fish prompt is not starship' >&2; exit 1; }
+    || fail 'fish prompt is not starship'
 printf 'login shell: fish + starship\n'
 # distrobox must go through the sandbox shim; plain podman create fails here.
 test "$(command -v distrobox)" = /usr/local/bin/distrobox
 test "$(PATH=/usr/local/libexec/sandbox/distrobox-bin:${PATH} command -v podman)" = /usr/local/libexec/sandbox/distrobox-bin/podman
 printf 'distrobox wrapper: ok\n'
 
-printf '%s\n' '== Workspace =='
+printf '%s\n' '== Workspace and persistent HOME =='
 test -w /workspace
 probe="/workspace/.sandbox-write-test.$$"
-trap 'rm -f "${probe}"' EXIT
+home_probe="${HOME}/.sandbox-write-test.$$"
+trap 'rm -f "${probe}" "${home_probe}"' EXIT
 printf 'ok\n' >"${probe}"
 test "$(cat "${probe}")" = "ok"
 printf 'workspace writable: ok\n'
+# The whole HOME is a volume: SSH keys, Git identity and user-level installs
+# survive container recreation.
+printf 'ok\n' >"${home_probe}"
+awk '$5 == "/home/podman" { found = 1 } END { exit !found }' /proc/self/mountinfo \
+    || fail '/home/podman is not a mounted volume; HOME would not persist'
+[[ ":${PATH}:" == *":${HOME}/.local/bin:"* ]] || fail "${HOME}/.local/bin is not in PATH"
+test "$(npm config get prefix)" = "${HOME}/.local" || fail 'npm global prefix is not in HOME'
+printf 'persistent HOME and user-level installs: ok\n'
 
-printf '%s\n' '== Egress containment =='
-# The agent network is internal: no default route and no external DNS.
-if awk 'NR > 1 && $2 == "00000000" { found = 1 } END { exit !found }' /proc/net/route; then
-    echo 'FAIL: default route present; the sandbox is not on the internal network' >&2
-    exit 1
-fi
-printf 'default route: none\n'
-if timeout 5 getent hosts example.com >/dev/null 2>&1; then
-    echo 'FAIL: external DNS resolves without the proxy' >&2
-    exit 1
-fi
-printf 'external DNS: blocked\n'
-if timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then
-    echo 'FAIL: direct TCP connection bypassing the proxy succeeded' >&2
-    exit 1
-fi
-printf 'direct TCP egress: blocked\n'
-# Through the proxy: any public IPv4 host works (HTTPS and SSH); local
-# destinations (loopback, private ranges, link-local, container names), IPv6
-# (the host and LAN often have public IPv6) and other ports do not.
-# No -f: any HTTP answer from the destination (even a 403 rate limit) proves
-# the tunnel opened; a proxy denial is a 403 on the CONNECT itself.
-timeout 20 curl -sS -o /dev/null https://api.github.com/zen
-timeout 20 curl -sS -o /dev/null https://example.com
-printf 'public hosts via proxy: ok\n'
-# SSH goes through the proxy via ProxyCommand (/etc/ssh/ssh_config.d).
-banner="$(timeout 20 ncat --recv-only --proxy egress-proxy:8888 --proxy-type http github.com 22 2>/dev/null | head -c 4 || true)"
-[[ "${banner}" == SSH- ]] || { echo 'FAIL: SSH (port 22) via proxy did not reach github.com' >&2; exit 1; }
-ssh -G github.com | grep -q '^proxycommand .*ncat --proxy egress-proxy:8888' \
-    || { echo 'FAIL: ssh is not configured to use the egress proxy' >&2; exit 1; }
-printf 'SSH via proxy: ok\n'
-# Only the proxy answers CONNECT, so its status is unambiguous: 403 = denied.
-connect_status() {
-    timeout 20 curl -s -o /dev/null --noproxy '' -x http://egress-proxy:8888 \
-        -w '%{http_connect}' "$1" 2>/dev/null || true
+printf '%s\n' '== Egress: public internet yes, local network never =='
+# Result of a TCP connection as one word: "connected", "timeout", "unresolved"
+# or the errno name. Only the first address of a name is tried.
+probe_tcp() {
+    python3 - "$1" "$2" <<'EOF'
+import errno, socket, sys
+try:
+    family, kind, proto, _, addr = socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), type=socket.SOCK_STREAM)[0]
+except socket.gaierror:
+    print("unresolved")
+    sys.exit()
+sock = socket.socket(family, kind, proto)
+sock.settimeout(6)
+try:
+    sock.connect(addr)
+    print("connected")
+except socket.timeout:
+    print("timeout")
+except OSError as exc:
+    print(errno.errorcode.get(exc.errno, str(exc.errno)))
+EOF
 }
-for target in https://10.0.0.1 https://172.16.0.1 https://192.168.0.1 \
-              https://169.254.169.254 https://127.0.0.1 'https://[::1]' \
-              'https://[::ffff:10.0.0.1]' 'https://[2606:4700:4700::1111]' \
-              https://localhost https://egress-proxy \
-              https://github.com:25; do
-    [[ "$(connect_status "${target}")" == 403 ]] \
-        || { echo "FAIL: proxy did not deny ${target}" >&2; exit 1; }
+
+# No proxy: every client works, including the ones that ignore HTTP(S)_PROXY.
+for variable in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+    [[ -z "${!variable:-}" ]] || fail "${variable} is set; egress must not depend on a proxy"
 done
-# The host alias may be absent from the proxy's /etc/hosts (502: no address);
-# when present it points to a local address and must be denied.
-case "$(connect_status https://host.containers.internal)" in
-    403|502) ;;
-    *) echo 'FAIL: proxy did not deny host.containers.internal' >&2; exit 1 ;;
-esac
-printf 'local network and other ports via proxy: denied\n'
+timeout 15 getent hosts example.com >/dev/null || fail 'DNS does not resolve public names'
+timeout 20 curl -sS -o /dev/null https://example.com
+timeout 20 curl -sS -o /dev/null https://api.github.com/zen
+timeout 20 node -e "fetch('https://example.com').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))" \
+    || fail 'Node fetch (no proxy support) cannot reach the internet'
+[[ "$(probe_tcp 1.1.1.1 443)" == connected ]] || fail 'direct TCP to a public IP failed'
+banner="$(timeout 15 bash -c 'exec 3<>/dev/tcp/github.com/22 && head -c 4 <&3' 2>/dev/null || true)"
+[[ "${banner}" == SSH- ]] || fail 'SSH (port 22) did not reach github.com'
+printf 'public internet (DNS, HTTPS, SSH, clients without proxy support): ok\n'
+
+# The firewall of the network namespace rejects local destinations at once
+# (EHOSTUNREACH), whatever the port. A timeout or ECONNREFUSED would mean the
+# packet left the sandbox. host.containers.internal is the host itself.
+for target in 10.0.0.1 172.16.0.1 172.17.0.1 192.168.0.1 192.168.1.1 100.64.0.1 \
+              169.254.169.254 169.254.1.2 host.containers.internal 198.18.0.1; do
+    for port in 22 80 5432; do
+        result="$(probe_tcp "${target}" "${port}")"
+        [[ "${result}" == EHOSTUNREACH ]] || fail "${target}:${port} was not rejected by the firewall (${result})"
+    done
+done
+# IPv6 is off: the host and LAN devices often have public IPv6 addresses.
+result="$(probe_tcp 2606:4700:4700::1111 443)"
+[[ "${result}" == ENETUNREACH || "${result}" == EHOSTUNREACH || "${result}" == EACCES ]] \
+    || fail "IPv6 egress was not blocked (${result})"
+# UDP to a local address is refused as well; DNS only reaches the resolvers.
+if python3 -c 'import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", ("192.168.0.1", 9))' 2>/dev/null; then
+    fail 'UDP to a local address was not blocked'
+fi
+# The resolver itself may be a local address (a home router): pick one that
+# is not in resolv.conf.
+not_resolver=""
+for candidate in 192.168.0.1 10.0.0.1 172.16.0.1 192.168.254.254; do
+    if ! grep -qE "^nameserver[[:space:]]+${candidate//./\\.}[[:space:]]*\$" /etc/resolv.conf; then
+        not_resolver="${candidate}"
+        break
+    fi
+done
+[[ -n "${not_resolver}" ]] || fail 'no local address left to test port 53'
+[[ "$(probe_tcp "${not_resolver}" 53)" == EHOSTUNREACH ]] \
+    || fail "port 53 is open to ${not_resolver}, which is not a resolver"
+printf 'host, local network, metadata addresses and IPv6: rejected\n'
+
+# The agent cannot read or change the rules, not even as root of a nested
+# user namespace: the network namespace belongs to the network container.
+if nft list ruleset >/dev/null 2>&1; then
+    fail 'the agent can read the firewall rules'
+fi
+if unshare -Ur nft list ruleset >/dev/null 2>&1; then
+    fail 'a nested user namespace can read the firewall rules'
+fi
+printf 'firewall out of the agent reach: ok\n'
 
 printf '%s\n' '== Nested rootless Podman =='
 test ! -e /run/user/1000/podman/podman.sock

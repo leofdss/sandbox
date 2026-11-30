@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# readlink: este arquivo pode ser um link em ~/.local/bin (comando `sandbox`).
+ROOT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)"
 
 if [[ ! -x "${ROOT_DIR}/blackbox/sandbox" ]]; then
     printf 'sandbox.sh: roteador não encontrado ou sem permissão de execução: %s\n' \

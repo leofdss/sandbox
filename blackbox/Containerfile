@@ -30,6 +30,7 @@ RUN dnf -y install \
       gcc-c++ \
       git \
       glibc-langpack-en \
+      iproute \
       jq \
       less \
       make \
@@ -38,7 +39,7 @@ RUN dnf -y install \
       mesa-libGL \
       mesa-vulkan-drivers \
       nano \
-      nmap-ncat \
+      nftables \
       nodejs \
       npm \
       openssh-clients \
@@ -53,6 +54,7 @@ RUN dnf -y install \
       python3 \
       python3-pip \
       ripgrep \
+      rsync \
       tar \
       unzip \
       util-linux \
@@ -122,7 +124,6 @@ COPY --chmod=0755 scripts/healthcheck.sh /usr/local/bin/sandbox-healthcheck
 COPY --chmod=0755 scripts/verify.sh /usr/local/bin/sandbox-verify
 COPY --chmod=0755 scripts/distrobox-podman.sh /usr/local/libexec/sandbox/distrobox-bin/podman
 COPY --chmod=0755 scripts/distrobox-wrapper.sh /usr/local/libexec/sandbox/distrobox-wrapper
-COPY --chmod=0755 scripts/distrobox-init-hook.sh /usr/local/libexec/sandbox/distrobox-init-hook
 COPY --chmod=0644 config/distrobox.conf /etc/distrobox/distrobox.conf
 # Host-side distrobox commands go through the wrapper (see the scripts).
 # distrobox-init/-export/-host-exec run inside the distrobox and stay as is.
@@ -132,24 +133,31 @@ RUN for cmd in distrobox distrobox-assemble distrobox-create distrobox-enter \
       ln -s /usr/local/libexec/sandbox/distrobox-wrapper "/usr/local/bin/${cmd}"; \
     done
 COPY --chmod=0644 config/opencode/opencode.jsonc /etc/opencode/opencode.jsonc
-COPY --chmod=0644 AGENTS.md /etc/opencode/instructions/AGENTS.md
-COPY --chmod=0644 docs/OPENCODE.md /etc/opencode/instructions/OPENCODE.md
-COPY --chmod=0644 docs/SECURITY.md /etc/opencode/instructions/SECURITY.md
+# What an agent working in /workspace needs to know about the sandbox. The
+# maintainer documentation (AGENTS.md, docs/) describes this repository, which
+# does not exist inside the container, and stays out of the agent context.
+COPY --chmod=0644 config/opencode/SANDBOX.md /etc/opencode/instructions/SANDBOX.md
 COPY --chmod=0644 .opencode/agents /etc/opencode/agents
-COPY --chmod=0644 .opencode/commands /etc/opencode/commands
 COPY --chmod=0644 config/gitconfig /etc/gitconfig
-COPY --chmod=0644 config/ssh_config.conf /etc/ssh/ssh_config.d/40-sandbox-proxy.conf
 COPY --chmod=0644 config/bashrc.sh /etc/profile.d/sandbox.sh
 COPY --chmod=0644 config/sandbox.fish /etc/fish/conf.d/sandbox.fish
-# Egress proxy (public IPs only), run by the separate egress-proxy service.
-# Baked into the image: edits in the agent container never reach the proxy.
-COPY --chmod=0755 scripts/egress-proxy.py /usr/local/libexec/sandbox/egress-proxy
+# Egress firewall, run by the separate network container that owns the
+# network namespace, and the workspace snapshot helper, run by a container
+# without network. Baked into the image: edits made in the agent container
+# never reach them.
+COPY --chmod=0755 scripts/netfilter.sh /usr/local/libexec/sandbox/netfilter
+COPY --chmod=0755 scripts/snapshot.sh /usr/local/libexec/sandbox/snapshot
 
+# The whole HOME is a persistent volume. User-level installs (npm -g,
+# pip --user, cargo, rustup) land in it and survive container recreation;
+# image-managed tools keep precedence in PATH.
 ENV HOME=/home/podman \
     XDG_CONFIG_HOME=/home/podman/.config \
     XDG_DATA_HOME=/home/podman/.local/share \
     XDG_CACHE_HOME=/home/podman/.cache \
     XDG_RUNTIME_DIR=/run/user/1000 \
+    PATH=${PATH}:/home/podman/.local/bin:/home/podman/.cargo/bin \
+    NPM_CONFIG_PREFIX=/home/podman/.local \
     LANG=en_US.UTF-8 \
     LC_ALL=en_US.UTF-8 \
     TERM=xterm-256color \

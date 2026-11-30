@@ -6,12 +6,11 @@
 ./sandbox ai
 ```
 
-Isso executa `opencode --standalone /workspace`, evitando o serviço compartilhado em segundo plano. Na primeira sessão:
+Isso guarda um snapshot do workspace e executa `opencode --standalone /workspace`, evitando o serviço compartilhado em segundo plano. Na primeira sessão:
 
 1. execute `/connect`;
 2. escolha o provedor;
-3. conclua a autenticação;
-4. revise as permissões antes de aprovar comandos.
+3. conclua a autenticação.
 
 Para automação não interativa:
 
@@ -19,21 +18,39 @@ Para automação não interativa:
 ./sandbox run "Explique a arquitetura e aponte riscos sem editar arquivos"
 ```
 
-Não acrescente `--auto` ao fluxo padrão. Regras `deny` continuam válidas com autoaprovação, mas pedidos `ask` deixam de oferecer a mesma revisão humana.
+## O que pede confirmação
+
+A barreira de segurança é o container: o agente não alcança o host nem a rede local, só enxerga o projeto e o workspace tem snapshot. Confirmar cada comando recriaria a supervisão manual que o sandbox existe para dispensar. Por isso:
+
+| Ação | Regra |
+|---|---|
+| Shell, buscas, `webfetch`, `websearch` | `allow` |
+| Editar arquivos do projeto (agente `build`) | `allow` |
+| `git push`, `npm`/`pnpm`/`yarn`/`cargo publish`, `twine upload`, `podman push` | `ask`: saem do sandbox e um snapshot não os desfaz |
+| Editar `opencode.jsonc`, `AGENTS.md` e `.opencode/**` do projeto; `skill`; subagentes que não sejam `reviewer`, `security-reviewer` e `explore` | `ask` |
+| `sudo`, `doas`, `su`, `podman system reset` | `deny` |
+| Ler `.env`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`; editar `.env`; pastas fora de `/workspace` | `deny`, por regra e por policy |
+
+Essas regras valem para todos os agentes. No agente `plan`, a edição de arquivos continua negada pela regra embutida do OpenCode, mas o shell é liberado como nos outros: "somente planejar" não é uma garantia contra um comando que altere arquivos, e sim o snapshot do workspace. Os revisores começam com deny-all e não herdam o shell liberado.
+
+As regras casam com o texto do comando. Um script que faça push, ou `git -C pasta push`, não é reconhecido: o que impede um push indevido é o agente não ter credencial para isso. Veja "Credenciais" abaixo e [SECURITY.md](SECURITY.md#permissões-do-opencode).
+
+`--auto` aprova também os pedidos `ask`. Não o use como padrão, e nunca num sandbox que guarde credenciais com alcance fora dele.
+
+Para voltar a confirmar cada comando de shell, troque `allow` por `ask` na regra `{ "action": "shell", "resource": "*" }` de `config/opencode/opencode.jsonc` e reconstrua a imagem.
 
 ## Arquivos de instrução
 
-No diretório `blackbox/` do repositório:
+| Arquivo no repositório | Na imagem | Para quê |
+|---|---|---|
+| `config/opencode/opencode.jsonc` | `/etc/opencode/opencode.jsonc` | configuração V2 gerenciada: permissões e policies |
+| `config/opencode/SANDBOX.md` | `/etc/opencode/instructions/SANDBOX.md` | o que o agente precisa saber sobre o ambiente; carregado em toda sessão |
+| `.opencode/agents/*.md` | `/etc/opencode/agents/` | agentes revisores, disponíveis em qualquer projeto |
+| `AGENTS.md`, `docs/`, `.opencode/commands/` | não são copiados | manutenção deste repositório, no host |
 
-- `AGENTS.md`: arquitetura, comandos, convenções e limites obrigatórios.
-- `docs/OPENCODE.md` e `docs/SECURITY.md`: instruções complementares.
-- `config/opencode/opencode.jsonc`: configuração V2 gerenciada e regras de confirmação.
-- `.opencode/agents/*.md`: agentes especializados com frontmatter V2.
-- `.opencode/commands/verify.md`: slash command `/verify`.
+O `SANDBOX.md` é curto de propósito. Ele entra no contexto de toda sessão, em qualquer projeto: descreve só o que muda dentro do sandbox (arquivos, rede, instalação de ferramentas, containers aninhados e o que pede confirmação). A arquitetura e as regras de manutenção do ambiente não ajudam um agente que está trabalhando no projeto do usuário.
 
-Durante o build, esses arquivos são instalados em `/etc/opencode` na imagem. Assim, ficam disponíveis em qualquer projeto montado em `/workspace` (por padrão, a pasta `sandbox/` do repositório) sem montar o `blackbox` no container. Se um projeto tiver seu próprio `AGENTS.md` ou `opencode.jsonc`, ele será combinado com as regras gerenciadas, que têm precedência maior.
-
-Versionar o `AGENTS.md` do ambiente permite que todas as pessoas e agentes recebam a mesma orientação. Alterações nesses arquivos entram em novos builds da imagem; não são montadas dinamicamente a partir do host.
+Se um projeto tiver seu próprio `AGENTS.md` ou `opencode.jsonc`, ele será combinado com as regras gerenciadas, que têm precedência maior. Alterações nos arquivos acima entram em novos builds da imagem; não são montadas dinamicamente a partir do host.
 
 ## Agentes incluídos
 
@@ -45,11 +62,11 @@ Use após uma mudança:
 Use o subagente reviewer para revisar o diff atual. Procure regressões e testes ausentes; não edite nada.
 ```
 
-Ele começa com deny-all e pode ler arquivos permitidos e consultar `git status`; buscas e diffs pedem confirmação porque seu conteúdo pode incluir segredos.
+Ele começa com deny-all e libera somente leitura, busca e inspeção Git (`git status`, `diff`, `log`, `show`), sem pedir confirmação.
 
 ### `security-reviewer`
 
-Use para Containerfile, Compose, mounts, rede ou permissões:
+Use para Containerfile, mounts, rede ou permissões:
 
 ```text
 Use o subagente security-reviewer para revisar os mounts e privilégios atuais, incluindo riscos residuais.
@@ -59,7 +76,7 @@ Ele não edita, não instala e não deve acessar segredos. As conclusões precis
 
 ### `/verify`
 
-O comando orienta validação de shell, Compose, build, Podman aninhado e GUI quando disponível. Builds e downloads continuam sujeitos a confirmação.
+Comando de manutenção para sessões do OpenCode abertas no host, na pasta `blackbox/`: orienta a validação de scripts, containers e GUI após uma mudança no ambiente. Não é copiado para a imagem.
 
 ## Formato V2
 
@@ -82,7 +99,7 @@ As configurações do sistema, globais e do projeto se combinam. Policies gerenc
 
 ## Credenciais
 
-A autenticação fica no volume `opencode-data`, não no repositório. Não use:
+A autenticação do OpenCode fica no volume `sandbox_opencode-data`, não no repositório. Não use:
 
 ```bash
 # Evite exportar segredos do host para o container:
@@ -92,10 +109,12 @@ A autenticação fica no volume `opencode-data`, não no repositório. Não use:
 
 Se um provedor corporativo exigir variável de ambiente, crie um mecanismo de injeção de curta duração fora do Git e revise seus riscos. Não monte arquivos de credenciais pessoais por conveniência.
 
+Para o Git, crie a chave SSH dentro do sandbox e cadastre-a como deploy key de um repositório, não na sua conta: o `HOME` do sandbox é compartilhado por todos os projetos, e o que estiver nele fica ao alcance de qualquer agente.
+
 ## Personalização segura
 
 - Adicione regras específicas depois da regra ampla e teste a precedência.
-- Prefira `ask` para shell e ferramentas externas.
+- Mantenha em `ask` tudo o que tem efeito fora do sandbox (push, publicação, deploy, envio de mensagens). Ao dar ao agente uma ferramenta nova desse tipo, acrescente a regra.
 - Não permita edição silenciosa das próprias políticas sem revisão.
 - Mantenha agentes de revisão sem escrita.
 - Não configure MCP/plugins de origem desconhecida: eles executam código e ampliam a superfície.

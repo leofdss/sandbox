@@ -17,9 +17,14 @@ Consulta realizada em **26 de novembro de 2026**. As decisões priorizam documen
 
 ## Podman Compose
 
+O host não usa mais Compose: o script `sandbox` chama `podman run` diretamente. O `podman-compose` continua instalado **dentro** da imagem, para os projetos do usuário.
+
 - [containers/podman-compose](https://github.com/containers/podman-compose): funcionamento rootless/daemon-less, dependências e instalação.
-- [Extensão `x-podman.in_pod`](https://github.com/containers/podman-compose/blob/main/docs/Extensions.md): necessidade de desativar o pod ao usar `userns_mode`.
 - [`podman compose` — documentação](https://docs.podman.io/en/stable/markdown/podman-compose.1.html): relação entre o wrapper do Podman e o provedor externo `podman-compose`.
+
+## Rede
+
+O desenho da rede (um container dono do namespace, com firewall nftables, e o agente dentro dele) não veio de uma receita publicada: foi verificado por experimento neste projeto e é conferido a cada mudança pelas checagens de `scripts/validate.sh` e `scripts/verify.sh`. As opções usadas estão na documentação já citada do [`podman run`](https://docs.podman.io/en/stable/markdown/podman-run.1.html) (`--network pasta`, `--network container:`, `--cap-add`, `--sysctl`).
 
 ## OpenCode V2
 
@@ -48,8 +53,8 @@ Consulta realizada em **26 de novembro de 2026**. As decisões priorizam documen
 
 1. Podman aninhado sem socket do host e sem `--privileged`, aceitando a exceção SELinux documentada.
 2. `keep-id` com UID/GID interno explícito para propriedade correta no workspace.
-3. Storage rootless em volume separado, evitando overlay-sobre-overlay no bind mount.
+3. Storage rootless em volume separado por projeto, evitando overlay-sobre-overlay no bind mount.
 4. Wayland independente de PipeWire; PulseAudio como compatibilidade necessária no WSLg.
 5. GUI, mídia, GPU e portas como opt-in; D-Bus fora do escopo.
-6. OpenCode V2 com instruções versionadas, agentes read-only e auto-update desativado.
+6. OpenCode V2 com políticas versionadas, um resumo curto do ambiente como instrução, agentes revisores read-only e auto-update desativado.
 7. GUI remota não tratada como simples bind mount: requer transporte como Waypipe.

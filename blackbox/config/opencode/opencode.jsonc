@@ -7,9 +7,7 @@
   "automations": false,
   "default_agent": "build",
   "instructions": [
-    "/etc/opencode/instructions/AGENTS.md",
-    "/etc/opencode/instructions/OPENCODE.md",
-    "/etc/opencode/instructions/SECURITY.md"
+    "/etc/opencode/instructions/SANDBOX.md"
   ],
   "watcher": {
     "ignore": [
@@ -21,23 +19,29 @@
     // Only the selected user workspace is available to agents.
     { "action": "external_directory", "resource": "*", "effect": "deny" },
 
-    { "action": "shell", "resource": "*", "effect": "ask" },
-    { "action": "shell", "resource": "git status *", "effect": "allow" },
-    // Diffs and log output can contain secrets tracked by Git.
-    { "action": "shell", "resource": "git diff *", "effect": "ask" },
-    { "action": "shell", "resource": "git log *", "effect": "ask" },
-    { "action": "shell", "resource": "git show *", "effect": "ask" },
-    { "action": "shell", "resource": "sandbox-verify *", "effect": "ask" },
+    // The container is the security boundary: the workspace has a snapshot
+    // outside the agent's reach, the host and the local network are
+    // unreachable and nothing of the host is mounted. Commands that stay
+    // inside the sandbox run without confirmation.
+    { "action": "shell", "resource": "*", "effect": "allow" },
 
-    // These destructive/authority-changing operations stay unavailable even
-    // with --auto. Routine Podman use is still possible with confirmation.
-    { "action": "shell", "resource": "git push *", "effect": "deny" },
+    // What leaves the sandbox and cannot be undone by a snapshot asks first.
+    { "action": "shell", "resource": "git push *", "effect": "ask" },
+    { "action": "shell", "resource": "npm publish *", "effect": "ask" },
+    { "action": "shell", "resource": "pnpm publish *", "effect": "ask" },
+    { "action": "shell", "resource": "yarn publish *", "effect": "ask" },
+    { "action": "shell", "resource": "cargo publish *", "effect": "ask" },
+    { "action": "shell", "resource": "twine upload *", "effect": "ask" },
+    { "action": "shell", "resource": "podman push *", "effect": "ask" },
+
+    // There is no root here (sudo would wait for a password forever) and a
+    // store reset would destroy every nested container of the project.
     { "action": "shell", "resource": "sudo *", "effect": "deny" },
     { "action": "shell", "resource": "doas *", "effect": "deny" },
     { "action": "shell", "resource": "su *", "effect": "deny" },
     { "action": "shell", "resource": "podman system reset *", "effect": "deny" },
 
-    // Shell commands must not become a shortcut around sensitive-file rules.
+    // Keep secrets out of the model context.
     { "action": "read", "resource": "*.env", "effect": "deny" },
     { "action": "read", "resource": "*.env.*", "effect": "deny" },
     { "action": "read", "resource": "*.pem", "effect": "deny" },
@@ -46,10 +50,9 @@
     { "action": "read", "resource": "*id_ed25519*", "effect": "deny" },
     { "action": "read", "resource": "*.env.example", "effect": "allow" },
 
-    // The grep permission matches the expression, not the searched path.
-    { "action": "grep", "resource": "*", "effect": "ask" },
-    { "action": "webfetch", "resource": "*", "effect": "ask" },
-    { "action": "websearch", "resource": "*", "effect": "ask" },
+    { "action": "grep", "resource": "*", "effect": "allow" },
+    { "action": "webfetch", "resource": "*", "effect": "allow" },
+    { "action": "websearch", "resource": "*", "effect": "allow" },
     { "action": "skill", "resource": "*", "effect": "ask" }
   ],
 
@@ -88,7 +91,6 @@
     { "action": "tool.use", "resource": "edit:*.env", "effect": "deny" },
     { "action": "tool.use", "resource": "edit:*.env.*", "effect": "deny" },
     { "action": "tool.use", "resource": "edit:*.env.example", "effect": "allow" },
-    { "action": "tool.use", "resource": "shell:git push *", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:sudo *", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:doas *", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:podman system reset *", "effect": "deny" }

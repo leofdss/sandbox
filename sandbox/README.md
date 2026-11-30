@@ -1,10 +1,10 @@
 # Espaço de trabalho do usuário
 
-Esta pasta é reservada para **seus projetos e arquivos de trabalho**. Não coloque aqui arquivos da infraestrutura do Blackbox.
+Esta pasta é um lugar sugerido para **seus projetos**. Não coloque aqui arquivos da infraestrutura do Blackbox.
 
-- **No host:** `sandbox/`, na raiz do repositório
-- **Dentro do container:** `/workspace`
-- **Ambiente e ferramentas:** `blackbox/`, na raiz do repositório (não montado no container)
+- **Cada subpasta é um projeto**, com o seu próprio sandbox: o agente que trabalha em um não enxerga os outros.
+- **Dentro do container**, a pasta do projeto aparece como `/workspace`.
+- **Ambiente e ferramentas** ficam em `blackbox/`, na raiz do repositório, e nunca são montados no container.
 
 ## Baixar um projeto
 
@@ -15,10 +15,21 @@ git -C sandbox clone <URL-DO-PROJETO>
 ./sandbox.sh ai
 ```
 
-Todos os projetos desta pasta aparecem em `/workspace` no container. Para expor somente um projeto por vez, use um caminho absoluto:
+Com um único projeto aqui, ele é usado automaticamente. Com mais de um, entre na pasta do projeto ou indique qual:
 
 ```bash
-WORKSPACE_DIR="$PWD/sandbox/meu-app" ./sandbox.sh ai
+./sandbox.sh -w sandbox/meu-app ai
+```
+
+Os projetos também podem ficar fora deste repositório: o `sandbox` usa o projeto Git da pasta de onde é chamado, ou a pasta indicada com `-w`. Veja "Projetos e workspace" no [README principal](../README.md#projetos-e-workspace).
+
+## Desfazer um estrago
+
+Antes de cada sessão é guardada uma cópia do projeto, fora do alcance do agente:
+
+```bash
+./sandbox.sh snapshots    # lista as cópias
+./sandbox.sh restore      # volta para a última
 ```
 
 Evite guardar senhas, chaves privadas, tokens e outros segredos nos projetos. As credenciais do OpenCode ficam em volumes separados, fora desta pasta.

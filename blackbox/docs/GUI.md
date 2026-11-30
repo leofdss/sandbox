@@ -40,13 +40,12 @@ Sem GPU, o rendering por software costuma funcionar, com desempenho menor.
 ./sandbox exec xeyes      # compatibilidade X11
 ```
 
-`gui-verify` verifica:
+`gui-verify` roda o `sandbox-verify` completo com os testes de GUI:
 
-- execução de um container aninhado;
+- ferramentas, workspace, contenção de rede e execução de um container aninhado;
 - conexão `wayland-info`;
 - `xdpyinfo`, se X11 estiver habilitado;
-- `pw-cli info 0` ou `pactl info`, se áudio estiver habilitado;
-- escrita no workspace.
+- `pw-cli info 0` ou `pactl info`, se áudio estiver habilitado.
 
 Um teste de protocolo não substitui o teste visual de cada toolkit/aplicativo.
 
@@ -71,7 +70,7 @@ PULSE_SERVER=unix:/mnt/wslg/PulseServer
 
 O script resolve esses caminhos e os apresenta em locais neutros no container. Não é necessário montar `/mnt/wslg` inteiro.
 
-Em outros compositores, o XWayland pode exigir um cookie. Nesse caso o arquivo `XAUTHORITY` (ou `$HOME/.Xauthority`) é montado individualmente como leitura, e o hostname do container assume o hostname do host para que entradas `FamilyLocal` sejam encontradas. O cookie é uma credencial da sessão: use `--no-x11` se a aplicação for nativa Wayland.
+Em outros compositores, o XWayland pode exigir um cookie. Nesse caso o arquivo `XAUTHORITY` (ou `$HOME/.Xauthority`) é montado individualmente como leitura, e o hostname do sandbox assume o hostname do host para que entradas `FamilyLocal` sejam encontradas. O cookie é uma credencial da sessão: use `--no-x11` se a aplicação for nativa Wayland.
 
 Para a vGPU:
 
@@ -87,7 +86,7 @@ Isso adiciona `/dev/dxg`, `/usr/lib/wsl` e `LD_LIBRARY_PATH=/usr/lib/wsl/lib`, s
 DRI_DEVICE=/dev/dri/renderD129 ./sandbox gui --gpu
 ```
 
-`group_add: keep-groups` preserva o grupo `render` no modo DRI e requer `crun`. Drivers NVIDIA proprietários e treinamento de modelos por CDI não fazem parte deste perfil de GUI.
+`--group-add keep-groups` preserva o grupo `render` no modo DRI e requer `crun`. Drivers NVIDIA proprietários e treinamento de modelos por CDI não fazem parte deste perfil de GUI.
 
 ## Servidor headless e aplicativo remoto
 
@@ -122,7 +121,7 @@ Em SSH sem sessão gráfica isso é esperado. Não use o modo `gui`; configure W
 
 ### `Permission denied` no socket
 
-Não execute o container como root. O Compose mapeia o usuário do host para UID 1000. Em SELinux, verifique os logs AVC antes de mudar labels. O perfil já usa `label=disable` para o Podman aninhado; não desabilite o SELinux do host inteiro.
+Não execute o container como root. O `sandbox` mapeia o usuário do host para o UID 1000 (`keep-id`). Em SELinux, verifique os logs AVC antes de mudar labels. O perfil já usa `label=disable` para o Podman aninhado; não desabilite o SELinux do host inteiro.
 
 ### Janela preta ou falha EGL
 
