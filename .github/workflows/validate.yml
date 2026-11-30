@@ -1,0 +1,42 @@
+name: validate
+
+# Contrato estático do ambiente: sintaxe dos scripts, regras de isolamento nos
+# arquivos e o ruleset do firewall. A validação em execução
+# (./sandbox.sh validate) precisa de Podman rootless e roda só localmente.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1, fixada por commit.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Contrato estático (validate --static)
+        run: ./sandbox.sh validate --static
+
+      - name: Firewall aceito pelo kernel
+        # Carrega o ruleset de verdade num namespace de rede descartável. O
+        # runner restringe user namespaces sem privilégio, por isso o sudo.
+        run: |
+          set -euo pipefail
+          command -v nft >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q nftables; }
+          bash blackbox/scripts/netfilter.sh render '169.254.1.1 10.255.255.254' 203.0.113.7/24 192.168.1.20/24 \
+            > "${RUNNER_TEMP}/sandbox.nft"
+          sudo unshare -n sh -c 'nft -f "$1" && nft list chain inet sandbox output' _ "${RUNNER_TEMP}/sandbox.nft" \
+            > "${RUNNER_TEMP}/loaded.txt"
+          grep 'policy drop' "${RUNNER_TEMP}/loaded.txt"
+
+      - name: shellcheck
+        # Versão pré-instalada no runner; só avisos e erros reprovam.
+        run: shellcheck --severity=warning -x sandbox.sh blackbox/sandbox blackbox/scripts/*.sh .githooks/pre-commit
