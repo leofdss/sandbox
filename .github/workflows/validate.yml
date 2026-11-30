@@ -1,7 +1,8 @@
 name: validate
 
-# Contrato estático do ambiente: sintaxe dos scripts, regras de isolamento nos
-# arquivos e o ruleset do firewall. A validação em execução
+# Contrato estático do ambiente: sintaxe dos scripts, os argumentos reais de
+# cada container em todos os perfis, a ida e volta dos snapshots e do modo
+# isolado e o ruleset do firewall. A validação em execução
 # (./sandbox.sh validate) precisa de Podman rootless e roda só localmente.
 on:
   push:
@@ -23,7 +24,14 @@ jobs:
           persist-credentials: false
 
       - name: Contrato estático (validate --static)
-        run: ./sandbox.sh validate --static
+        # Os autotestes de snapshots e do modo isolado precisam de rsync, e os
+        # perfis de GUI, de python3; sem eles essas checagens seriam
+        # ignoradas, e aqui isso conta como falha.
+        run: |
+          set -euo pipefail
+          command -v rsync >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q rsync; }
+          ./sandbox.sh validate --static | tee "${RUNNER_TEMP}/static.txt"
+          ! grep -E '^SKIP +S-(15|16|17|22) ' "${RUNNER_TEMP}/static.txt"
 
       - name: Firewall aceito pelo kernel
         # Carrega o ruleset de verdade num namespace de rede descartável. O
