@@ -17,6 +17,7 @@ node --version
 fish --version
 starship --version | sed -n 1p
 rsync --version | sed -n 1p
+tmux -V
 distrobox version
 # The interactive shell is fish no matter which shell the host uses.
 test "$(getent passwd "$(id -un)" | cut -d: -f7)" = /usr/bin/fish
@@ -27,6 +28,21 @@ printf 'login shell: fish + starship\n'
 test "$(command -v distrobox)" = /usr/local/bin/distrobox
 test "$(PATH=/usr/local/libexec/sandbox/distrobox-bin:${PATH} command -v podman)" = /usr/local/libexec/sandbox/distrobox-bin/podman
 printf 'distrobox wrapper: ok\n'
+
+# Shared libraries that headless browsers (Chromium of Playwright/Puppeteer,
+# downloaded into HOME) need and that cannot be installed without root.
+# Read once and matched from a here-string: with pipefail, a "grep -q" that
+# exits at the first hit would kill ldconfig and fail the check for nothing.
+libraries="$(ldconfig -p)"
+for library in libnss3.so libnspr4.so libatk-1.0.so.0 libatk-bridge-2.0.so.0 libcups.so.2 libdrm.so.2 \
+               libgbm.so.1 libxkbcommon.so.0 libasound.so.2 libpango-1.0.so.0 libXcomposite.so.1 \
+               libXdamage.so.1 libXfixes.so.3 libXrandr.so.2; do
+    grep -qF "${library} " <<<"${libraries}" || fail "${library} is missing (headless browsers would not start)"
+done
+printf 'headless browser libraries: ok\n'
+# "sandbox forward" reaches the servers of this sandbox through this relay.
+/usr/local/libexec/sandbox/forward ping || fail 'the port-forwarding relay is not answering'
+printf 'port-forwarding relay: ok\n'
 
 printf '%s\n' '== Workspace and persistent HOME =='
 test -w /workspace

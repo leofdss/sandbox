@@ -49,7 +49,7 @@ flowchart LR
     user --> dev
     blackbox -.->|"sandbox build"| dev
     project ==>|"/workspace"| dev
-    project -.->|"antes de cada sessão"| snaps
+    project -.->|"antes e durante cada sessão"| snaps
     volumes --- dev
     gui -.->|"sockets individuais"| dev
     secrets -.-x|"nunca montados"| dev
@@ -58,16 +58,17 @@ flowchart LR
     fw -.-x|"rejeitado"| deny
 ```
 
-Cada projeto tem o seu sandbox: um container rootless que só enxerga a pasta daquele projeto. Ele não tem rede própria; usa a rede de um container auxiliar onde um firewall libera a internet pública e rejeita o host e a rede local. Antes de cada sessão, o workspace é copiado para um volume que o agente não alcança. Dentro do sandbox há Podman e distrobox para criar outros ambientes sem tocar no host. O contrato de saúde e isolamento é conferido por `./sandbox.sh validate`.
+Cada projeto tem o seu sandbox: um container rootless que só enxerga a pasta daquele projeto. Ele não tem rede própria; usa a rede de um container auxiliar onde um firewall libera a internet pública e rejeita o host e a rede local. Antes de cada sessão, e a cada poucos minutos durante ela, o workspace é copiado para um volume que o agente não alcança. No [modo isolado](#modo-isolado), opcional, o agente nem toca na pasta: trabalha numa cópia e você decide o que volta. Dentro do sandbox há Podman e distrobox para criar outros ambientes sem tocar no host. O contrato de saúde e isolamento é conferido por `./sandbox.sh validate`.
 
 ## Por que esta abordagem?
 
 - O agente vê somente a pasta do projeto como `/workspace`, não o seu `HOME` nem outros projetos.
-- Um erro do agente no workspace pode ser desfeito: há um snapshot de antes de cada sessão.
+- Um erro do agente no workspace pode ser desfeito: há um snapshot de antes de cada sessão e outros durante ela, e dá para restaurar só um arquivo.
+- Se preferir, o agente trabalha numa cópia do projeto ([modo isolado](#modo-isolado)) e nada chega à pasta real sem você ver o que mudou.
 - O Podman roda **dentro** do sandbox, com imagens e containers aninhados em volume separado.
 - Não há `--privileged`, `SYS_ADMIN`, socket Docker/Podman do host, SSH agent ou credenciais herdadas.
 - A rede é filtrada pelo kernel, não por um proxy: qualquer programa funciona sem configuração, e nenhum alcança o host, a LAN ou outros containers.
-- Memória, CPU e processos têm limite, para um build descontrolado não travar o computador.
+- Memória (sem swap adicional), CPU e processos têm limite, para um build descontrolado não travar o computador.
 - Como o container é a barreira, o agente trabalha sem pedir confirmação a cada comando; só o que sai do sandbox (push, publicação) pede.
 - Imagem base, OpenCode e starship são fixados por digest/checksum para builds reproduzíveis.
 
@@ -85,7 +86,9 @@ Consulte o [modelo de ameaças e limites](blackbox/docs/SECURITY.md): container 
 │   ├── Containerfile                 imagem rootless, OpenCode e starship verificados
 │   ├── .env.example                  modelo das variáveis opcionais
 │   ├── scripts/netfilter.sh          firewall de saída (nftables)
-│   ├── scripts/snapshot.sh           snapshots e restauração do workspace
+│   ├── scripts/snapshot.sh           snapshots e restauração do workspace e do HOME
+│   ├── scripts/workcopy.py           modo isolado: cópia do projeto, apply e discard
+│   ├── scripts/forward.py            encaminhamento de portas do host para o sandbox
 │   ├── scripts/validate.sh           contrato de saúde e isolamento
 │   ├── scripts/verify.sh             testes funcionais de dentro do container
 │   ├── scripts/distrobox-*.sh        adaptação do distrobox ao Podman aninhado
@@ -108,7 +111,7 @@ Regras de separação:
 - Linux x86_64 ou ARM64 (ou WSL2);
 - Podman rootless 5.x/6.x, com a rede `pasta` (padrão desde o Podman 5);
 - `/dev/fuse`, user namespaces e subordinate UIDs/GIDs configurados;
-- Bash, coreutils e `iproute2` (comando `ip`).
+- Bash, coreutils, `iproute2` (comando `ip`) e `flock` (do util-linux, presente em praticamente toda distribuição).
 
 O `podman-compose` não é mais necessário no host. Instalação dos pacotes, conforme a distribuição:
 
@@ -192,45 +195,112 @@ O `sandbox` recusa pastas amplas ou sensíveis: `/` e as pastas logo abaixo dela
 | Comando | Função |
 |---|---|
 | `./sandbox.sh build` | Constrói a imagem fixada. |
-| `./sandbox.sh up` | Inicia o perfil headless sem portas. |
+| `./sandbox.sh up` | Inicia o perfil headless. |
 | `./sandbox.sh shell` | Abre fish com prompt starship. |
-| `./sandbox.sh ai` | Abre OpenCode com servidor privado. |
+| `./sandbox.sh ai` | Abre o agente (OpenCode, com servidor privado). `--detach` o deixa rodando em segundo plano. |
+| `./sandbox.sh attach` | Volta para o agente iniciado com `ai --detach`. |
 | `./sandbox.sh run "Explique este repositório"` | Executa um prompt não interativo. |
 | `./sandbox.sh exec <cmd>` | Executa um comando no sandbox do projeto. |
-| `./sandbox.sh snapshot` / `snapshots` | Guarda agora uma cópia do workspace / lista as cópias. |
-| `./sandbox.sh restore [NOME]` | Volta o workspace para um snapshot (padrão: o último). |
+| `./sandbox.sh forward 8080` | Publica uma porta do sandbox em `127.0.0.1` do host, sem recriar nada. |
+| `./sandbox.sh snapshot` / `snapshots` | Guarda agora uma cópia do workspace / lista as cópias. Em `snapshots`, `diff` e `restore`, `--home` age sobre as credenciais do sandbox e `--copy`, sobre a cópia do modo isolado. |
+| `./sandbox.sh diff [NOME]` | Mostra o que mudou desde um snapshot (`-p` mostra o conteúdo). |
+| `./sandbox.sh restore [NOME] [-- CAMINHO...]` | Volta o workspace, ou só alguns caminhos, para um snapshot (padrão: o último). |
+| `./sandbox.sh isolate` / `apply` / `discard` | [Modo isolado](#modo-isolado): o agente trabalha numa cópia; `apply` leva as mudanças ao projeto. |
+| `./sandbox.sh packages add <pacote>` | Instala pacotes do Fedora só para este projeto. |
 | `./sandbox.sh verify` | Testa ferramentas, escrita, contenção de rede e Podman aninhado (de dentro do container). |
 | `./sandbox.sh validate` | Valida saúde e isolamento de fora e de dentro dos containers; `--static` só confere os arquivos. |
 | `./sandbox.sh gui` | Abre shell com Wayland e áudio detectado. |
 | `./sandbox.sh gui-verify` | Testa containers, Wayland e áudio. |
-| `./sandbox.sh ports` | Perfil headless com `APP_PORT` publicada em loopback. |
-| `./sandbox.sh status` | Lista os sandboxes, os contadores do firewall e o uso de disco. |
+| `./sandbox.sh status` | Lista os sandboxes, as portas, o que o firewall rejeitou e o uso de disco. |
 | `./sandbox.sh config` | Mostra os argumentos do Podman para o projeto. |
 | `./sandbox.sh doctor` | Mostra pré-requisitos, limites e sockets do host. |
 | `./sandbox.sh logs` | Acompanha os logs dos dois containers. |
 | `./sandbox.sh down` | Remove os containers do projeto e preserva os volumes; `--all` remove os de todos os projetos. |
-| `./sandbox.sh reset` | **Apaga o HOME, as credenciais e o armazenamento aninhado**, após confirmação. Workspaces e snapshots ficam. |
+| `./sandbox.sh rm` | Apaga o que o sandbox guarda **deste projeto** fora da pasta dele: containers, armazenamento aninhado, snapshots e cópia isolada. |
+| `./sandbox.sh prune` | O mesmo, para os projetos cuja pasta não existe mais. |
+| `./sandbox.sh reset` | **Apaga o HOME, as credenciais (e as cópias delas nos snapshots) e o armazenamento aninhado**, após confirmação. Workspaces e snapshots dos projetos ficam. |
 
-Todas as opções estão em `./sandbox.sh help`. A opção `-w PASTA` vem antes do comando.
+Todas as opções estão em `./sandbox.sh help`. As opções `-w PASTA` e `--recreate` vêm antes do comando.
 
-Os containers só são recriados quando a configuração muda: outro perfil (`up`, `ports`, `gui`), imagem reconstruída ou outros limites. `shell`, `ai`, `run`, `verify`, `validate` e `exec` reutilizam um sandbox GUI ou com portas já em execução. Mudança de rede do host (Wi-Fi, VPN) não recria nada: o firewall é atualizado no lugar. Os volumes persistem; processos em execução num container recriado são encerrados, com um aviso.
+A imagem é construída no primeiro uso e reconstruída sozinha quando os arquivos de que ela é feita mudam (um `git pull`, uma edição em `blackbox/`): o `sandbox` e os scripts de dentro da imagem precisam ser da mesma versão.
+
+Os containers só são recriados quando a configuração muda: outro perfil (`up`, `gui`), imagem reconstruída, outros limites, outra lista de pacotes ou a entrada e saída do modo isolado. `shell`, `ai`, `run`, `verify`, `validate` e `exec` reutilizam um sandbox GUI já em execução. Mudança de rede do host (Wi-Fi, VPN) e publicação de portas (`forward`) não recriam nada. Os volumes persistem.
+
+Recriar encerra o que estiver rodando no sandbox. Por isso, se houver sessões abertas nele (outro terminal, um agente em segundo plano), o comando pergunta antes; sem terminal para perguntar, ele para e pede `--recreate`:
+
+```bash
+./sandbox.sh --recreate up
+```
+
+Dois comandos ao mesmo tempo no mesmo projeto não se atropelam: o segundo espera o primeiro terminar de criar ou copiar.
+
+### Agente em segundo plano
+
+```bash
+./sandbox.sh ai --detach      # o agente continua mesmo se o terminal fechar
+./sandbox.sh attach           # volta a ele; Ctrl-b d sai sem encerrar
+```
+
+O agente roda dentro de um `tmux` no sandbox. A variável `SANDBOX_AI_CMD` troca o OpenCode por outro agente que você tenha instalado no `HOME` do sandbox.
 
 ## Snapshots e restauração
 
-`shell`, `ai`, `run` e `gui` guardam uma cópia do workspace antes de começar. A cópia inclui `.git` e os arquivos ignorados pelo Git, fica num volume que o agente não monta e só ocupa espaço pelo que mudou desde a anterior. Se nada mudou, nada é criado.
+`shell`, `ai`, `run` e `gui` guardam uma cópia do workspace antes de começar e, nas sessões interativas, outra a cada 10 minutos (`SANDBOX_SNAPSHOT_INTERVAL`). A cópia inclui `.git` e os arquivos ignorados pelo Git, fica num volume que o agente não monta e só ocupa espaço pelo que mudou desde a anterior. Se nada mudou, nada é criado.
 
 ```bash
-./sandbox.sh snapshots            # lista as cópias do projeto
-./sandbox.sh restore              # volta para a última (mostra o que muda e pede confirmação)
+./sandbox.sh snapshots                 # lista as cópias, com hora local e motivo
+./sandbox.sh diff                      # o que mudou desde a última
+./sandbox.sh diff 20261130-154746 -p -- src/app.py   # o conteúdo, de um arquivo
+./sandbox.sh restore                   # volta para a última (mostra o que muda e pede confirmação)
 ./sandbox.sh restore 20261130-154746   # um snapshot específico (nomes em UTC)
-./sandbox.sh snapshot             # guarda uma cópia agora
+./sandbox.sh restore 20261130-154746 -- src/app.py docs   # só esses caminhos
+./sandbox.sh snapshot                  # guarda uma cópia agora
 ```
 
-O `restore` guarda o estado atual antes de restaurar, então ele mesmo pode ser desfeito; se não conseguir guardá-lo por inteiro, não restaura nada. São mantidas as 10 cópias mais recentes por projeto (`SANDBOX_SNAPSHOT_KEEP`; `0` desliga o snapshot automático).
+O `restore` guarda o estado atual antes de restaurar, então ele mesmo pode ser desfeito; se não conseguir guardá-lo por inteiro, não restaura nada.
 
-Os snapshots são identificados pelo caminho da pasta: um projeto movido ou renomeado começa uma série nova, e a antiga continua no volume `sandbox_snapshots` até ele ser apagado (`podman volume rm sandbox_snapshots` apaga as cópias de todos os projetos).
+São mantidas as 10 cópias periódicas mais recentes de cada projeto, as 10 mais recentes dos outros motivos (antes de uma sessão, manuais, antes de um `restore` ou `apply`) e, além delas, a primeira de cada dia dos últimos 14 dias (`SANDBOX_SNAPSHOT_KEEP`, em que `0` desliga os snapshots automáticos, e `SANDBOX_SNAPSHOT_DAYS`). Assim, uma sessão longa não apaga o snapshot do início dela nem o estado de ontem.
+
+**Credenciais do sandbox.** O `HOME` é compartilhado por todos os projetos, então um agente descuidado pode estragar a chave SSH ou o login criados ali. Junto com o workspace é guardada uma série à parte com `~/.ssh`, a configuração do Git e do `gh`, e a configuração e o login do OpenCode:
+
+```bash
+./sandbox.sh snapshots --home
+./sandbox.sh restore --home
+```
+
+O histórico de sessões do OpenCode e os logins de outras ferramentas não entram nessa série.
+
+Os snapshots são identificados pelo caminho da pasta: um projeto movido ou renomeado começa uma série nova. `./sandbox.sh rm` apaga os do projeto atual e `./sandbox.sh prune`, os dos projetos cuja pasta sumiu.
 
 Isto protege contra estragos de uma sessão, não substitui backup nem um remoto Git: as cópias ficam no mesmo disco, e o que saiu do sandbox (um push, uma chamada de API) não volta. Detalhes em [SECURITY.md](blackbox/docs/SECURITY.md#workspace-e-snapshots).
+
+## Modo isolado
+
+No modo padrão, o agente escreve direto na pasta do projeto e os snapshots são a rede de segurança. No modo isolado, opcional e por projeto, o agente trabalha numa **cópia**; nada chega à pasta real até você pedir:
+
+```bash
+./sandbox.sh isolate          # copia o projeto para um volume e liga o modo
+./sandbox.sh ai               # o agente trabalha na cópia
+./sandbox.sh apply -n -p      # mostra o que o agente mudou, sem aplicar
+./sandbox.sh apply            # leva as mudanças para o projeto (pede confirmação)
+./sandbox.sh apply src docs   # só esses caminhos
+./sandbox.sh discard          # joga fora as mudanças e deixa a cópia igual ao projeto
+./sandbox.sh isolate off      # volta ao modo direto
+```
+
+Como funciona:
+
+- O `apply` leva para o projeto os arquivos que o agente criou, alterou ou apagou, e traz para a cópia o que **você** mudou no projeto nesse meio-tempo. Antes, guarda um snapshot do projeto e outro da cópia.
+- Um arquivo alterado dos dois lados é um **conflito**: fica como está no projeto e o `apply` avisa. Rodar `apply` de novo para esse caminho aplica a versão do agente; `discard` fica com a sua.
+- Uma mudança do agente dentro de uma pasta que, no projeto, virou arquivo ou link fica **bloqueada**: nada é gravado através de um link. Ela continua na cópia até você resolver no projeto.
+- A pasta `.git` nunca sai da cópia: commits feitos pelo agente não chegam ao seu repositório, só os arquivos. Revise com `git diff` no host e faça o commit você mesmo. A cada `apply` ou `discard`, o `.git` da cópia volta a ser igual ao do projeto.
+- Durante o `apply` e o `discard` o sandbox fica **pausado** (alguns segundos) e volta sozinho: assim nada do que o agente estiver gravando se perde nem entra pela metade. Só é aplicado o que foi mostrado; se a cópia mudou enquanto você decidia, o `apply` para e pede para rodar de novo.
+- A cópia tem os próprios snapshots, feitos antes de cada sessão e durante ela, e antes de cada `apply` e `discard`: `./sandbox.sh snapshots --copy`, `diff --copy` e `restore --copy` funcionam como os do projeto. Um `rm -rf` do agente na cópia, ou um `discard` por engano, tem volta.
+- Há uma cópia por projeto, com tudo o que a pasta tem (incluindo dependências instaladas), então ela ocupa o mesmo espaço em disco. O projeto precisa ser legível por inteiro: se algum arquivo não puder ser copiado (uma pasta de dados de outro usuário, por exemplo), o `isolate` avisa quais e não liga o modo.
+
+`./sandbox.sh isolate off` recusa-se a desligar enquanto houver mudanças não aplicadas; `--discard` as joga fora. Ao desligar, a cópia e os snapshots dela são apagados.
+
+O modo isolado é anotado no host (`~/.config/sandbox-ai/`). Se essa anotação sumir, o `sandbox` não volta ao modo direto por conta própria: ele para e pede `isolate` (que retoma a cópia como estava) ou `isolate off --discard`.
 
 ## Configuração opcional (`blackbox/.env`)
 
@@ -240,11 +310,15 @@ O arquivo `blackbox/.env` **não é obrigatório**. Sem ele, o script usa estes 
 |---|---|---|
 | `WORKSPACE_DIR` | veja [Projetos e workspace](#projetos-e-workspace) | pasta montada como `/workspace` |
 | `SANDBOX_NAME` | `sandbox` | prefixo do nome dos containers (`<prefixo>-<pasta>-<hash>`) |
-| `SANDBOX_MEMORY` | 75% da memória do host | limite de memória do agente (`0` desliga) |
+| `SANDBOX_MEMORY` | 75% da memória do host | limite de memória do agente, sem swap além dele (`0` desliga) |
 | `SANDBOX_CPUS` | todas as CPUs menos uma | limite de CPU do agente (`0` desliga) |
 | `SANDBOX_PIDS_LIMIT` | `2048` | limite de processos |
-| `SANDBOX_SNAPSHOT_KEEP` | `10` | snapshots mantidos por projeto (`0` desliga) |
-| `APP_PORT` | `8080` | porta publicada no perfil `ports` |
+| `SANDBOX_SNAPSHOT_KEEP` | `10` | snapshots mantidos por projeto, contados à parte para os periódicos e para os outros (`0` desliga os automáticos) |
+| `SANDBOX_SNAPSHOT_DAYS` | `14` | dias em que o primeiro snapshot do dia é mantido |
+| `SANDBOX_SNAPSHOT_INTERVAL` | `10` | minutos entre os snapshots durante uma sessão (`0` desliga) |
+| `SANDBOX_AI_CMD` | `opencode --standalone /workspace` | comando aberto por `ai` |
+| `SANDBOX_GIT_IDENTITY` | `1` | `0` não copia a identidade do Git do host para o sandbox |
+| `APP_PORT` | `8080` | porta publicada pelo comando antigo `ports` (prefira `forward`) |
 | `DRI_DEVICE` | `/dev/dri/renderD128` | GPU no perfil `gui --gpu` |
 
 Crie o arquivo só para mudar algum desses valores de forma fixa:
@@ -256,13 +330,26 @@ cp blackbox/.env.example blackbox/.env
 - Só essas variáveis são lidas; outras linhas são ignoradas e o arquivo nunca é executado como script.
 - Uma variável definida no comando tem prioridade sobre o `.env` (por exemplo, `SANDBOX_MEMORY=4g ./sandbox.sh ai`).
 - Os limites de memória e CPU exigem cgroup v2 com os controladores `memory` e `cpu` delegados ao usuário; o `doctor` mostra se estão disponíveis.
+- O limite vale para cada sandbox. Vários abertos ao mesmo tempo podem somar mais que a memória do host; nesse caso o comando avisa, e a saída é parar os que não estão em uso (`down`) ou reduzir `SANDBOX_MEMORY`.
 - O `.env` está no `.gitignore`. Mesmo assim, não coloque chaves de API nele: credenciais são configuradas com `/connect` no OpenCode e ficam num volume do Podman.
 
 ## Shell, ferramentas e distrobox
 
 `./sandbox.sh shell` (e `gui` sem comando) abre **fish** com prompt **starship**, independente do shell do host: o shell de login do usuário no container é `/usr/bin/fish`. O prompt usa o preset `no-nerd-font` em `/etc/starship.toml`, que funciona em qualquer terminal sem fontes especiais; um `~/.config/starship.toml` pessoal tem prioridade. Bash continua instalado e é usado pelos scripts.
 
-Não há root no sandbox. Ferramentas de usuário são instaladas no `HOME`, que é um volume e persiste: `npm install -g` (vai para `~/.local`), `pip install --user`, `cargo install`, `rustup`. Para pacotes de sistema, use o **distrobox**, que cria ambientes de outras distribuições sobre o Podman aninhado, com `/workspace` e o `HOME` do sandbox montados, e onde `sudo` funciona:
+Não há root no sandbox. Ferramentas de usuário são instaladas no `HOME`, que é um volume e persiste: `npm install -g` (vai para `~/.local`), `pip install --user`, `cargo install`, `rustup`. A imagem já traz o `tmux` e as bibliotecas de que navegadores headless precisam (o Chromium baixado pelo Playwright ou pelo Puppeteer).
+
+Para pacotes de sistema de que o projeto precisa sempre, declare-os no host; o `sandbox` cria uma imagem só para o projeto, e eles sobrevivem à recriação:
+
+```bash
+./sandbox.sh packages add postgresql ffmpeg   # nomes de pacotes do Fedora
+./sandbox.sh packages                         # lista
+./sandbox.sh packages remove ffmpeg
+```
+
+A lista fica no host (`~/.config/sandbox-ai/`), fora do alcance do agente, e vale no próximo `up`, `shell` ou `ai`.
+
+Para experimentar pacotes sem mudar a imagem, use o **distrobox**, que cria ambientes de outras distribuições sobre o Podman aninhado, com `/workspace` e o `HOME` do sandbox montados, e onde `sudo` funciona:
 
 ```bash
 ./sandbox.sh shell
@@ -285,7 +372,11 @@ Para voltar a confirmar cada comando, troque `"effect": "allow"` por `"ask"` na 
 
 ## Git e credenciais
 
-Nada do host é herdado: nem `~/.ssh`, nem o agente SSH, nem tokens. Para clonar e enviar por SSH, crie uma chave **dentro** do sandbox; ela fica no `HOME` persistente:
+Nenhuma credencial do host é herdada: nem `~/.ssh`, nem o agente SSH, nem tokens. A única coisa copiada é a identidade de autor do Git (o nome e o endereço da configuração global do host), no primeiro uso, para que `git commit` funcione no sandbox. `SANDBOX_GIT_IDENTITY=0` desliga a cópia, e uma identidade já configurada no sandbox nunca é sobrescrita.
+
+O jeito mais seguro de trabalhar é **o agente fazer os commits e você dar o push pelo host**: a pasta do projeto é a mesma, então os commits já estão no seu repositório, e nenhuma credencial precisa existir dentro do sandbox.
+
+Se o agente precisar clonar ou enviar por conta própria, crie uma chave **dentro** do sandbox; ela fica no `HOME` persistente:
 
 ```bash
 ./sandbox.sh shell
@@ -294,6 +385,8 @@ cat ~/.ssh/id_ed25519.pub
 ```
 
 Cadastre essa chave como **deploy key do repositório** (no GitHub: *Settings → Deploy keys*), com escrita só se o agente precisar dar push, em vez de adicioná-la à sua conta. O `HOME` é compartilhado por todos os projetos, então qualquer agente em qualquer sandbox alcança o que estiver nele: uma chave com acesso à conta inteira daria a todos eles acesso a todos os seus repositórios.
+
+**Worktrees e submódulos.** Num `git worktree` (ou num submódulo), `.git` é um arquivo que aponta para um repositório fora da pasta; como só a pasta é montada, o Git não funcionaria no sandbox. O `sandbox` avisa e não escolhe uma pasta assim sozinho: use o checkout principal ou um clone à parte (`git clone`).
 
 ## Aplicativos gráficos
 
@@ -348,12 +441,14 @@ Os containers internos usam a rede do sandbox, conforme a configuração recomen
 Para abrir no navegador do host um servidor que roda no sandbox:
 
 ```bash
-APP_PORT=8080 ./sandbox.sh ports
-# Aplicação escutando em 0.0.0.0:8080 dentro do sandbox fica em:
-# http://127.0.0.1:8080
+./sandbox.sh forward 8080         # http://127.0.0.1:8080 no host
+./sandbox.sh forward 3000 5173    # várias de uma vez
+./sandbox.sh forward 18080:8080   # porta 18080 do host -> 8080 do sandbox
+./sandbox.sh forward              # lista as portas publicadas
+./sandbox.sh forward --off 3000   # remove uma; --off sozinho remove todas
 ```
 
-O servidor precisa escutar em `0.0.0.0`; em `127.0.0.1` ele só é visível dentro do sandbox. Trocar para o perfil `ports` recria o sandbox: rode-o antes de subir o servidor.
+Nada é recriado: o servidor pode já estar rodando, e não importa se ele escuta em `127.0.0.1` ou em `0.0.0.0` dentro do sandbox. As portas só ficam acessíveis no próprio computador (`127.0.0.1`), nunca na rede local, e continuam valendo depois que o sandbox é recriado. O caminho é de mão única, do host para o sandbox: ele não dá ao agente acesso a nada do host. O comando antigo `ports` continua existindo como atalho para `forward $APP_PORT`.
 
 ## Rede de saída
 
@@ -364,7 +459,7 @@ O agente acessa a internet, mas **não alcança o seu PC nem a rede local por ne
 
 A política completa, o mecanismo e os limites (por exemplo, toda a internet pública pode receber dados) estão num lugar só: [SECURITY.md, seção "Rede de saída"](blackbox/docs/SECURITY.md#rede-de-saída).
 
-`./sandbox.sh status` mostra quantos pacotes o firewall rejeitou em cada sandbox; não há registro por destino. Após alterar o firewall ([`blackbox/scripts/netfilter.sh`](blackbox/scripts/netfilter.sh)), rode `./sandbox.sh build` e `./sandbox.sh validate`.
+`./sandbox.sh status` mostra quantos pacotes o firewall rejeitou em cada sandbox e para onde iam (por exemplo, `192.168.1.50:5432/tcp 14×`), o que ajuda a entender por que algo "não conecta": se o destino aparece ali, é um endereço local, e a saída é subir o serviço dentro do sandbox. Após alterar o firewall ([`blackbox/scripts/netfilter.sh`](blackbox/scripts/netfilter.sh)), rode `./sandbox.sh build` e `./sandbox.sh validate`.
 
 ## Persistência e recriação
 
@@ -373,9 +468,19 @@ A política completa, o mecanismo e os limites (por exemplo, toda a internet pú
 | `sandbox_home` | `HOME` do agente: ferramentas instaladas, chaves SSH criadas no sandbox, `~/.gitconfig`, histórico. Compartilhado por todos os projetos. |
 | `sandbox_opencode-config`, `-data`, `-cache` | Configuração, sessões e credenciais do OpenCode. Compartilhados. |
 | `sandbox_podman-storage_<projeto>` | Imagens, containers e distroboxes do Podman aninhado de cada projeto. |
-| `sandbox_snapshots` | Cópias dos workspaces. Nunca montado no container do agente. |
+| `sandbox_snapshots` | Cópias dos workspaces e das credenciais do `HOME`. Nunca montado no container do agente. |
+| `sandbox_work_<projeto>` | Só no modo isolado: a cópia do projeto em que o agente trabalha. |
+| `sandbox_forward_<projeto>` | O socket por onde o `forward` alcança os servidores do sandbox. Sem dados. |
 
-Só o que fica fora do `HOME` e do workspace (por exemplo, algo instalado em `/usr` ou `/tmp`) volta ao estado da imagem quando o container é recriado. `reset` apaga o `HOME`, as credenciais e os armazenamentos aninhados; os workspaces e os snapshots não são tocados. `./sandbox.sh status` mostra o tamanho de cada volume e o espaço livre.
+No host, `~/.config/sandbox-ai/<projeto>/` guarda o que o `sandbox` anota sobre cada projeto: o caminho da pasta, a lista de pacotes e se o modo isolado está ligado. Nenhum container monta essa pasta.
+
+Só o que fica fora do `HOME` e do workspace (por exemplo, algo instalado em `/usr` ou `/tmp`) volta ao estado da imagem quando o container é recriado. `./sandbox.sh status` mostra o tamanho de cada volume e o espaço livre, e o `sandbox` avisa quando restam menos de 5 GiB no disco do Podman.
+
+Para liberar espaço:
+
+- `./sandbox.sh rm` apaga o que o sandbox guarda do projeto atual fora da pasta dele (containers, armazenamento aninhado, snapshots, cópia isolada e lista de pacotes);
+- `./sandbox.sh prune` faz o mesmo para os projetos cuja pasta não existe mais, e remove as imagens de listas de pacotes que ninguém mais usa. Com `--yes`, ele pula os projetos cuja pasta-mãe está vazia ou inacessível (um disco desmontado tem essa cara) e pede que você decida sem `--yes`;
+- `./sandbox.sh reset` apaga o `HOME`, as credenciais (inclusive as cópias delas guardadas nos snapshots), os armazenamentos aninhados e as cópias isoladas de todos os projetos; os workspaces e os snapshots dos projetos não são tocados. Um projeto em modo isolado continua nele: rode `isolate` para refazer a cópia.
 
 > **Vindo de uma versão anterior (Compose e proxy)?** Os volumes do OpenCode são reaproveitados, então o login continua valendo. O volume `sandbox_podman-storage` e a imagem `localhost/sandbox-ai:<versão>` não são mais usados e podem ser removidos com `podman volume rm sandbox_podman-storage` e `podman rmi localhost/sandbox-ai:<versão>`.
 
@@ -416,7 +521,7 @@ Regras:
 
 Recomendado no GitHub (*Settings → Code security*): ativar **Secret scanning** e **Push protection**, gratuitos para repositórios públicos.
 
-Um segundo workflow, `.github/workflows/validate.yml`, roda em todo push e pull request o contrato estático (`validate --static`), carrega o ruleset do firewall num namespace de teste e passa o shellcheck nos scripts.
+Um segundo workflow, `.github/workflows/validate.yml`, roda em todo push e pull request o contrato estático (`validate --static`, que confere os argumentos reais de cada container em todos os perfis e faz a ida e volta dos snapshots e do modo isolado), carrega o ruleset do firewall num namespace de teste e passa o shellcheck nos scripts.
 
 ## Guia para agentes de IA
 
@@ -435,7 +540,9 @@ Se você é um agente lendo este repositório **no host**, para alterar o ambien
 | Containers, mounts, rede, limites e volumes | `blackbox/sandbox` (função `assemble`) ou `./sandbox.sh config` |
 | GUI, áudio e GPU | `blackbox/sandbox` (função `configure_gui`) e `blackbox/docs/GUI.md` |
 | Firewall de saída | `blackbox/scripts/netfilter.sh`; política em `blackbox/docs/SECURITY.md` |
-| Snapshots do workspace | `blackbox/scripts/snapshot.sh` |
+| Snapshots do workspace e do HOME | `blackbox/scripts/snapshot.sh` |
+| Modo isolado (cópia, `apply`, `discard`) | `blackbox/scripts/workcopy.py` |
+| Encaminhamento de portas (`forward`) | `blackbox/scripts/forward.py` e `blackbox/sandbox` (função `assemble_forward`) |
 | Testes do ambiente | `blackbox/scripts/verify.sh` (dentro do container) |
 | Contrato de saúde e isolamento | `blackbox/scripts/validate.sh` (`./sandbox.sh validate`) |
 | Permissões do OpenCode | `blackbox/config/opencode/opencode.jsonc` e `blackbox/docs/OPENCODE.md` |
@@ -446,8 +553,8 @@ Se você é um agente lendo este repositório **no host**, para alterar o ambien
 Fatos importantes:
 
 - Caminhos nos documentos são relativos à raiz do repositório ou a `blackbox/`, conforme indicado. Não presuma um caminho absoluto específico.
-- Dentro do container só existe `/workspace` (a pasta do projeto). `blackbox/` não está acessível; lá o agente recebe apenas `/etc/opencode/instructions/SANDBOX.md`.
-- Mudanças em `blackbox/` só valem dentro do container após `./sandbox.sh build`.
+- Dentro do container só existe `/workspace` (a pasta do projeto, ou a cópia dela no modo isolado). `blackbox/` não está acessível; lá o agente recebe apenas `/etc/opencode/instructions/SANDBOX.md`.
+- Mudanças em `blackbox/` só valem dentro do container depois que a imagem é reconstruída: o próximo comando do `sandbox` faz isso sozinho, ou rode `./sandbox.sh build`.
 - Commits seguem [Conventional Commits](https://www.conventionalcommits.org/pt-br/v1.0.0/) (ex.: `docs(cli): explicar a escolha do workspace`). Tipos, escopos e regras estão em `blackbox/AGENTS.md`, seção "Mensagens de commit".
 
 ## Documentação

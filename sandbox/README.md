@@ -25,11 +25,14 @@ Os projetos também podem ficar fora deste repositório: o `sandbox` usa o proje
 
 ## Desfazer um estrago
 
-Antes de cada sessão é guardada uma cópia do projeto, fora do alcance do agente:
+Antes de cada sessão, e a cada poucos minutos durante ela, é guardada uma cópia do projeto, fora do alcance do agente:
 
 ```bash
 ./sandbox.sh snapshots    # lista as cópias
-./sandbox.sh restore      # volta para a última
+./sandbox.sh diff         # o que mudou desde a última
+./sandbox.sh restore      # volta para a última (ou só alguns caminhos: restore -- arquivo)
 ```
+
+Para o agente nem tocar na pasta e você decidir o que volta, use o modo isolado (`./sandbox.sh isolate`, depois `apply`). Veja "Modo isolado" no [README principal](../README.md#modo-isolado).
 
 Evite guardar senhas, chaves privadas, tokens e outros segredos nos projetos. As credenciais do OpenCode ficam em volumes separados, fora desta pasta.

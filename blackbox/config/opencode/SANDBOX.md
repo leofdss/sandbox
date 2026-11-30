@@ -5,7 +5,8 @@ Este ambiente existe para você trabalhar com liberdade sem risco para o computa
 ## Arquivos
 
 - Só `/workspace` (o projeto) vem do computador do usuário. Nada mais dele existe aqui: nem o HOME, nem chaves, nem outros projetos.
-- Antes de cada sessão é guardado um snapshot do workspace fora do seu alcance, que o usuário pode restaurar. Mesmo assim, não apague nem reescreva o que não faz parte da tarefa.
+- Antes de cada sessão é guardado um snapshot do workspace fora do seu alcance, que o usuário pode restaurar; durante a sessão há outros, mas só enquanto o terminal dele estiver aberto nela. Mesmo assim, não apague nem reescreva o que não faz parte da tarefa.
+- Se `SANDBOX_ISOLATED` for `1`, `/workspace` é uma cópia do projeto: o usuário revisa e leva os arquivos para a pasta real com `sandbox apply`, no computador dele. Seus commits ficam só na cópia; não conte com eles nem com `git push` para entregar o trabalho. Ao terminar, diga o que mudou.
 - `/home/podman` persiste entre sessões e é compartilhado por todos os projetos. O resto do sistema (`/usr`, `/etc`, `/tmp`) volta ao estado da imagem quando o container é recriado.
 
 ## Rede
@@ -13,13 +14,14 @@ Este ambiente existe para você trabalhar com liberdade sem risco para o computa
 - A internet pública funciona direto, em qualquer porta, sem proxy e só por IPv4.
 - O computador do usuário, a rede local dele, outros containers e os endereços de metadados são bloqueados por um firewall que você não consegue ler nem alterar. A falha é imediata: `No route to host` (TCP) ou `Operation not permitted` (UDP), nunca um timeout.
 - `localhost` aqui é o próprio sandbox. Se a tarefa precisar de um serviço na máquina ou na rede do usuário (`host.containers.internal`, `192.168.x.x`, um banco local), não tente contornar: diga a ele que o sandbox não alcança esse destino.
-- Para o usuário abrir no navegador dele um servidor daqui, ele precisa rodar `sandbox ports` no computador dele: a porta `APP_PORT` (padrão 8080) é publicada em `127.0.0.1` de lá. Isso recria o sandbox: esta sessão e os processos em execução terminam, então combine antes e suba o servidor de novo depois. O servidor tem de escutar em `0.0.0.0`; em `127.0.0.1` ele só é visível aqui dentro.
+- Para o usuário abrir no navegador dele um servidor daqui, ele roda `sandbox forward PORTA` no computador dele: a porta aparece em `127.0.0.1` de lá. Nada é reiniciado e o servidor pode escutar em `127.0.0.1` ou `0.0.0.0`. Diga a ele qual porta encaminhar.
 
 ## Instalar ferramentas
 
 - Não há root: `sudo` pede uma senha que não existe. Não insista.
 - Instale no HOME, onde tudo persiste: `npm install -g` (vai para `~/.local`), `pip install --user`, `cargo install`, `rustup` e binários em `~/.local/bin`.
-- Para pacotes de sistema (`apt`, `dnf`), crie um distrobox, onde `sudo` funciona: `distrobox create -n dev -i docker.io/library/ubuntu:24.04` e `distrobox enter dev`. O `/workspace` aparece no mesmo caminho.
+- Para pacotes de sistema (`apt`, `dnf`), crie um distrobox, onde `sudo` funciona: `distrobox create -n dev -i docker.io/library/ubuntu:24.04` e `distrobox enter dev`. O `/workspace` aparece no mesmo caminho. Se o projeto precisar de um pacote sempre, peça ao usuário para rodar `sandbox packages add NOME` no computador dele.
+- `tmux` está instalado, para processos longos, e as bibliotecas de navegadores headless também (o Chromium do Playwright ou do Puppeteer funciona depois de baixado).
 
 ## Containers
 
@@ -32,3 +34,4 @@ Este ambiente existe para você trabalhar com liberdade sem risco para o computa
 
 - `git push`, publicar pacotes ou imagens e fazer deploy afetam o mundo real e não são desfeitos por um snapshot: peça confirmação ao usuário antes.
 - Não há credenciais do usuário aqui, a menos que ele mesmo as tenha criado dentro do sandbox. Não escreva segredos em arquivos do projeto, commits ou logs.
+- `git commit` costuma funcionar: o nome e o e-mail do autor vêm do computador do usuário. Se o Git disser que eles faltam, pergunte ao usuário quais usar em vez de inventar. Sem credencial para `git push`, faça os commits e avise: o usuário envia pelo computador dele.

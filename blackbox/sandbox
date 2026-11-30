@@ -7,11 +7,18 @@ REPO_DIR="$(dirname -- "${ROOT_DIR}")"
 PROJECTS_DIR="${REPO_DIR}/sandbox"
 
 # Built locally from the Containerfile; rebuilds are detected by image ID, so
-# the tag does not follow the version of any tool inside the image.
+# the tag does not follow the version of any tool inside the image. A project
+# with extra packages uses a derived image, localhost/sandbox-ai:pkg-<hash>.
 IMAGE="localhost/sandbox-ai:local"
 LIBEXEC=/usr/local/libexec/sandbox
 HOME_VOLUME=sandbox_home
 SNAPSHOT_VOLUME=sandbox_snapshots
+FORWARD_DIR=/run/sandbox-forward
+# Host-side notes about each project (workspace path, package list, isolated
+# mode). Never mounted in a container.
+STATE_ROOT="${XDG_CONFIG_HOME:-${HOME}/.config}/sandbox-ai"
+# Set by "validate --static": print the arguments without talking to Podman.
+OFFLINE="${SANDBOX_OFFLINE:-0}"
 
 # Read only the simple KEY=VALUE settings understood by this wrapper. Unlike
 # "source .env", this never executes the file as shell code. Real environment
@@ -25,7 +32,7 @@ if [[ -f "${ROOT_DIR}/.env" ]]; then
             value="${BASH_REMATCH[1]}"
         fi
         case "${key}" in
-            SANDBOX_NAME|WORKSPACE_DIR|SANDBOX_MEMORY|SANDBOX_CPUS|SANDBOX_PIDS_LIMIT|SANDBOX_SNAPSHOT_KEEP|APP_PORT|DRI_DEVICE)
+            SANDBOX_NAME|WORKSPACE_DIR|SANDBOX_MEMORY|SANDBOX_CPUS|SANDBOX_PIDS_LIMIT|SANDBOX_SNAPSHOT_KEEP|SANDBOX_SNAPSHOT_DAYS|SANDBOX_SNAPSHOT_INTERVAL|SANDBOX_AI_CMD|SANDBOX_GIT_IDENTITY|APP_PORT|DRI_DEVICE)
                 if [[ ! -v "${key}" ]]; then
                     # A relative workspace in .env is relative to this folder;
                     # one given on the command line is relative to the caller.
@@ -43,44 +50,77 @@ fi
 
 usage() {
     cat <<'EOF'
-Uso: sandbox [-w PASTA] <comando> [opções]
+Uso: sandbox [-w PASTA] [--recreate] <comando> [opções]
 
 Cada projeto (pasta de workspace) tem o seu próprio sandbox. Sem -w, o
 workspace é: dentro deste repositório, o projeto de sandbox/ onde você está
 (ou o único que existir); fora dele, o projeto Git da pasta atual. Uma pasta
 que não é um projeto Git precisa ser indicada com -w.
 
-  build                    constrói a imagem
-  up                       inicia o perfil headless
-  shell                    abre fish + starship (reutiliza GUI/portas já em execução)
-  ai                       abre o OpenCode com servidor privado
+Sessões
+  shell                    abre fish + starship (reutiliza a GUI já em execução)
+  ai [--detach] [args]     abre o agente (padrão: OpenCode); --detach o deixa
+                           rodando em segundo plano, dentro de um tmux
+  attach                   volta para o agente iniciado com --detach
   run <prompt...>          executa um prompt não interativo no OpenCode
-  exec <comando...>        executa no ambiente atual (headless ou GUI)
+  exec <comando...>        executa um comando no sandbox
   gui [opções] [-- cmd]    inicia Wayland + áudio detectado e abre fish
       --gpu                também expõe /dev/dri/renderD128
       --wslg-gpu           também expõe a vGPU do WSLg (/dev/dxg)
       --no-x11             não expõe a compatibilidade X11
       --no-audio           não expõe PipeWire/PulseAudio
-  gui-verify [opções]      executa os testes de container e GUI
-  ports                    inicia headless publicando APP_PORT em loopback
-  verify                   testa ferramentas, workspace, rede e Podman aninhado
-  validate [--static]      valida saúde e isolamento (contrato do ambiente)
-  snapshot                 guarda agora uma cópia do workspace
-  snapshots                lista as cópias do workspace
-  restore [NOME] [--yes]   volta o workspace para uma cópia (padrão: a última)
-  status                   lista os sandboxes, o firewall e o uso de disco
-  logs                     acompanha os logs
-  config                   mostra os argumentos do Podman para este workspace
-  doctor                   diagnostica pré-requisitos do host
-  down [--all]             remove os containers (preserva volumes)
-  reset                    apaga também credenciais, HOME e armazenamento
-  help                     mostra esta ajuda
+  forward [PORTA...]       publica portas do sandbox em 127.0.0.1 do host, sem
+                           recriar nada; HOST:SANDBOX usa portas diferentes;
+                           sem argumentos, lista; --off [PORTA...] remove
 
-shell, ai, run e gui guardam um snapshot do workspace antes de começar.
+Desfazer
+  snapshot                 guarda agora uma cópia do workspace
+  snapshots                lista as cópias
+  diff [NOME] [-p] [-- CAMINHO...]
+                           o que mudou desde uma cópia (-p mostra o conteúdo)
+  restore [NOME] [--yes] [-- CAMINHO...]
+                           volta o workspace, ou só os caminhos, para uma cópia
+                           (padrão: a última)
+  Em snapshots, diff e restore: --home age sobre as credenciais do HOME do
+  sandbox; --copy, sobre a cópia em que o agente trabalha no modo isolado
+
+Modo isolado (o agente trabalha numa cópia do projeto)
+  isolate                  liga o modo isolado para este projeto
+  isolate off [--discard]  desliga
+  apply [-n] [-p] [--yes] [CAMINHO...]
+                           mostra e leva as mudanças do agente para o projeto
+  discard [--yes]          joga fora as mudanças do agente
+
+Ambiente
+  build                    constrói a imagem
+  up                       inicia o perfil headless
+  packages [add|remove PACOTE...]
+                           pacotes do Fedora instalados só para este projeto
+  status                   sandboxes, portas, firewall e uso de disco
+  logs                     acompanha os logs
+  config [--gui [opções]]  mostra os argumentos do Podman para este workspace
+  doctor                   diagnostica pré-requisitos do host
+  verify                   testa ferramentas, workspace, rede e Podman aninhado
+  gui-verify [opções]      executa os testes de container e GUI
+  validate [--static]      valida saúde e isolamento (contrato do ambiente)
+
+Limpeza
+  down [--all]             remove os containers (preserva volumes)
+  rm [--yes]               apaga tudo deste projeto que fica fora da pasta dele:
+                           containers, armazenamento aninhado, snapshots e cópia
+  prune [--yes]            o mesmo, para os projetos cuja pasta não existe mais
+  reset                    apaga também credenciais, HOME e armazenamento
+
+shell, ai, run e gui guardam um snapshot do workspace antes de começar e, nas
+sessões interativas, outro a cada SANDBOX_SNAPSHOT_INTERVAL minutos. No modo
+isolado, o snapshot é da cópia. A imagem é reconstruída sozinha quando os
+arquivos de que ela é feita mudam.
+--recreate aceita recriar o sandbox mesmo com sessões abertas nele.
 
 Variáveis (ambiente ou blackbox/.env): WORKSPACE_DIR, SANDBOX_NAME,
 SANDBOX_MEMORY, SANDBOX_CPUS, SANDBOX_PIDS_LIMIT, SANDBOX_SNAPSHOT_KEEP,
-APP_PORT, DRI_DEVICE. Só no ambiente: VERIFY_PULL.
+SANDBOX_SNAPSHOT_DAYS, SANDBOX_SNAPSHOT_INTERVAL, SANDBOX_AI_CMD,
+SANDBOX_GIT_IDENTITY, APP_PORT, DRI_DEVICE. Só no ambiente: VERIFY_PULL.
 EOF
 }
 
@@ -93,19 +133,71 @@ note() {
     printf 'sandbox: %s\n' "$*" >&2
 }
 
+confirm() {
+    local answer
+    read -r -p "$1 [s/N] " answer || answer=""
+    [[ "${answer}" == [sSyY]* ]]
+}
+
+# File descriptor 9 holds the per-project lock (see lock_instance). No Podman
+# process may inherit it: a detached container would keep the lock for as
+# long as it runs.
+podman() {
+    command podman "$@" 9>&-
+}
+
 # Every Podman call costs a few hundred milliseconds, so the host facts are
 # read once per run: "<rootless> <cgroup version> [<controllers>]".
 HOST_INFO=""
+GRAPH_ROOT=""
 need_host() {
     [[ -z "${HOST_INFO}" ]] || return 0
+    if [[ "${OFFLINE}" == 1 ]]; then
+        HOST_INFO="true v2 [cpu memory pids]"
+        return 0
+    fi
     [[ "$(uname -s)" == "Linux" ]] || die "O modo sem VM adicional requer Linux ou WSL2."
     [[ "$(id -u)" -ne 0 ]] || die "Execute como usuário comum; o modo rootful não é suportado."
-    command -v podman >/dev/null || die "Podman não encontrado no host."
-    HOST_INFO="$(podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}')" \
+    type -P podman >/dev/null || die "Podman não encontrado no host."
+    local info
+    info="$(podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}|{{.Store.GraphRoot}}')" \
         || die "o Podman do host não respondeu (podman info)."
+    HOST_INFO="${info%%|*}"
+    GRAPH_ROOT="${info#*|}"
     [[ "${HOST_INFO}" == "true "* ]] || die "O Podman do host precisa estar em modo rootless."
     [[ -c /dev/fuse ]] || die "/dev/fuse é necessário para o Podman aninhado."
     command -v ip >/dev/null || die "iproute2 (comando ip) é necessário para negar as redes do host no firewall."
+}
+
+# One command at a time creates, removes or copies a project: two "up" in
+# parallel would both try to create the same containers. The lock is released
+# before a session starts, so it never waits for a long-running agent.
+LOCKED=0
+lock_instance() {  # [nowait]: returns 1 instead of waiting
+    [[ "${LOCKED}" == 0 ]] || return 0
+    command -v flock >/dev/null || return 0
+    local dir="${XDG_RUNTIME_DIR:-/tmp}"
+    [[ -d "${dir}" && -w "${dir}" ]] || dir=/tmp
+    dir="${dir}/sandbox-ai-${UID}"
+    mkdir -p "${dir}"
+    chmod 700 "${dir}"
+    exec 9>"${dir}/${NAME}.lock"
+    if ! flock -n 9; then
+        if [[ "${1:-}" == nowait ]]; then
+            exec 9>&-
+            return 1
+        fi
+        note "aguardando outro comando do sandbox neste projeto..."
+        flock -w 300 9 || die "outro comando do sandbox ainda está em andamento neste projeto; tente de novo."
+    fi
+    LOCKED=1
+}
+
+unlock_instance() {
+    [[ "${LOCKED}" == 1 ]] || return 0
+    flock -u 9
+    exec 9>&-
+    LOCKED=0
 }
 
 # ---------------------------------------------------------------------------
@@ -115,7 +207,7 @@ need_host() {
 # Never mount something that contains the user's HOME, this repository's
 # environment or credentials: the workspace is all the agent can damage.
 check_workspace() {
-    local ws="$1" home sensitive slashes
+    local ws="$1" home sensitive slashes resolved candidates=()
     home="$(realpath -- "${HOME}")"
     [[ "${ws}" != *:* && "${ws}" != *$'\n'* ]] || die "o caminho do workspace não pode conter ':' nem quebra de linha: ${ws}"
     # "/" and anything directly under it (/tmp, /home, /mnt, /etc...).
@@ -131,10 +223,18 @@ check_workspace() {
     [[ "${home}/" != "${ws}/"* ]] || die "workspace amplo demais (contém o seu HOME): ${ws}"
     [[ "${ROOT_DIR}/" != "${ws}/"* ]] || die "o workspace contém o blackbox; o agente poderia reescrever o próprio sandbox: ${ws}"
     [[ "${ws}/" != "${ROOT_DIR}/"* ]] || die "o workspace não pode ficar dentro de blackbox/: ${ws}"
-    # Neither inside nor around credentials and the Podman store (which
-    # holds the snapshots and the volumes of every sandbox).
-    for sensitive in .ssh .gnupg .config .aws .kube .docker .local/share/containers; do
-        sensitive="${home}/${sensitive}"
+    # Neither inside nor around credentials, the Podman store (which holds
+    # the snapshots and the volumes of every sandbox) and this tool's notes.
+    # GRAPH_ROOT is where this host really keeps it; each path also counts
+    # where a symlink leads (~/.config -> ~/dotfiles/config).
+    for sensitive in .ssh .gnupg .config .aws .kube .docker .local/share/containers "${STATE_ROOT}" "${GRAPH_ROOT}"; do
+        [[ -n "${sensitive}" ]] || continue
+        [[ "${sensitive}" == /* ]] || sensitive="${home}/${sensitive}"
+        candidates+=("${sensitive}")
+        resolved="$(realpath -m -- "${sensitive}" 2>/dev/null || true)"
+        [[ -z "${resolved}" || "${resolved}" == "${sensitive}" ]] || candidates+=("${resolved}")
+    done
+    for sensitive in "${candidates[@]}"; do
         [[ "${ws}/" != "${sensitive}/"* && "${sensitive}/" != "${ws}/"* ]] \
             || die "workspace sensível (fica dentro de ${sensitive} ou o contém): ${ws}"
     done
@@ -158,6 +258,14 @@ default_workspace() {
         *)
             # From a subfolder, the agent still needs the whole project (.git).
             if top="$(git -C "${cwd}" rev-parse --show-toplevel 2>/dev/null)" && [[ -d "${top}" ]]; then
+                if [[ -f "${top}/.git" ]]; then
+                    {
+                        printf 'sandbox: %s é um worktree ou submódulo do Git: o repositório dele fica fora da pasta\n' "${top}"
+                        printf 'e o Git não funcionaria dentro do sandbox. Use o checkout principal ou um clone à parte\n'
+                        printf '(git clone). Para usar esta pasta mesmo assim: %s -w %q <comando>\n' "$(basename -- "$0")" "${top}"
+                    } >&2
+                    return 1
+                fi
                 printf '%s\n' "${top}"
                 return
             fi
@@ -189,6 +297,7 @@ default_workspace() {
 }
 
 INSTANCE=""
+ISOLATED=0
 resolve_workspace() {
     [[ -z "${INSTANCE}" ]] || return 0
     local requested="${WORKSPACE_DIR:-}" ws slug hash prefix="${SANDBOX_NAME:-sandbox}"
@@ -207,9 +316,15 @@ resolve_workspace() {
     INSTANCE="${slug:-workspace}-${hash}"
     NAME="${prefix}-${INSTANCE}"
     NET_NAME="${NAME}-net"
+    FORWARD_NAME="${NAME}-fwd"
     # Nested images, containers and distroboxes belong to one project: two
     # sandboxes cannot share a Podman store while both are running.
     STORAGE_VOLUME="sandbox_podman-storage_${INSTANCE}"
+    FORWARD_VOLUME="sandbox_forward_${INSTANCE}"
+    # Isolated mode: the copy of the project the agent works on.
+    WORK_VOLUME="sandbox_work_${INSTANCE}"
+    STATE_DIR="${STATE_ROOT}/${INSTANCE}"
+    [[ ! -e "${STATE_DIR}/isolated" ]] || ISOLATED=1
 }
 
 # ---------------------------------------------------------------------------
@@ -218,54 +333,164 @@ resolve_workspace() {
 
 profile="headless"
 net_hostname="sandbox-ai"
-extra_net_args=()
 extra_dev_args=()
 bind_sources=()
+RECREATE=0
 
 is_running() {
     [[ "$(podman inspect --format '{{.State.Running}}' "$1" 2>/dev/null)" == "true" ]]
 }
 
-# State of both containers of the instance, read with a single Podman call
+# State of the containers of the instance, read with a single Podman call
 # and at most once per run.
 STATE_READ=0
 read_state() {
     [[ "${STATE_READ}" == 0 ]] || return 0
     STATE_READ=1
-    DEV_RUNNING="" DEV_CONFIG="" DEV_PROFILE="" DEV_IMAGE=""
+    DEV_RUNNING="" DEV_CONFIG="" DEV_PROFILE="" DEV_IMAGE="" DEV_SESSIONS=0 DEV_ISOLATED="" DEV_PAUSED=""
     NET_RUNNING="" NET_CONFIG="" INSTANCE_EXISTS=0
-    local name running config prof image
-    while IFS='|' read -r name running config prof image; do
-        INSTANCE_EXISTS=1
+    FWD_EXISTS=0 FWD_RUNNING="" FWD_PORTS="" FWD_IMAGE=""
+    local name running config prof image sessions isolated ports paused
+    while IFS='|' read -r name running config prof image sessions isolated ports paused; do
         if [[ "${name}" == "${NAME}" ]]; then
+            INSTANCE_EXISTS=1
             DEV_RUNNING="${running}" DEV_CONFIG="${config}" DEV_PROFILE="${prof}" DEV_IMAGE="${image}"
+            DEV_SESSIONS="${sessions}" DEV_ISOLATED="${isolated:-0}" DEV_PAUSED="${paused}"
         elif [[ "${name}" == "${NET_NAME}" ]]; then
+            INSTANCE_EXISTS=1
             NET_RUNNING="${running}" NET_CONFIG="${config}"
+        elif [[ "${name}" == "${FORWARD_NAME}" ]]; then
+            FWD_EXISTS=1 FWD_RUNNING="${running}" FWD_PORTS="${ports}" FWD_IMAGE="${image}"
         fi
     done < <(podman container inspect --format \
-        '{{.Name}}|{{.State.Running}}|{{index .Config.Labels "ai.sandbox.config-id"}}|{{index .Config.Labels "ai.sandbox.profile"}}|{{.Image}}' \
-        "${NAME}" "${NET_NAME}" 2>/dev/null || true)
+        '{{.Name}}|{{.State.Running}}|{{index .Config.Labels "ai.sandbox.config-id"}}|{{index .Config.Labels "ai.sandbox.profile"}}|{{.Image}}|{{len .ExecIDs}}|{{index .Config.Labels "ai.sandbox.isolated"}}|{{index .Config.Labels "ai.sandbox.ports"}}|{{.State.Paused}}' \
+        "${NAME}" "${NET_NAME}" "${FORWARD_NAME}" 2>/dev/null || true)
 }
 
-# The agent container depends on the network container: remove it first.
+# "apply" and "discard" pause the agent container while they compare and
+# change the copy of the isolated mode. One that was killed leaves it paused;
+# whoever holds the lock of the instance now knows nothing is being applied.
+resume_paused() {
+    [[ "${DEV_PAUSED}" == true ]] || return 0
+    podman unpause "${NAME}" >/dev/null 2>&1 || true
+    DEV_PAUSED=false
+    DEV_RUNNING=true
+}
+
+# The agent container depends on the network container: remove it first. The
+# port-forwarding container survives, so recreating a sandbox keeps its ports.
 remove_instance() {
     podman rm -f -v -t 2 --ignore "${NAME}" >/dev/null
     podman rm -f -v -t 2 --ignore "${NET_NAME}" >/dev/null
 }
 
-build_image() {
-    podman build --tag "${IMAGE}" --file "${ROOT_DIR}/Containerfile" "$@" "${ROOT_DIR}"
+# Identifies the files the image is built from. This script and the ones
+# inside the image call each other (snapshots, isolated mode, firewall,
+# forwarding): an image built from another version of the repository would
+# receive arguments it does not know, and "restore -- PATH", for example,
+# would restore everything.
+source_id() {
+    (
+        cd "${ROOT_DIR}"
+        # The Containerfile and what it copies from this folder.
+        mapfile -t copied < <(grep -v -- '--from=' Containerfile \
+            | sed -nE 's/^COPY( --[a-z]+=[^ ]+)* +([^ ]+) +[^ ]+$/\2/p')
+        find Containerfile "${copied[@]}" -type f -print0 \
+            | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16
+    )
 }
 
-# Building here only happens on the first start. Later rebuilds are
-# deliberate (./sandbox build) and are detected through the image ID.
+build_image() {
+    podman build --tag "${IMAGE}" --label "ai.sandbox.source=$(source_id)" \
+        --file "${ROOT_DIR}/Containerfile" "$@" "${ROOT_DIR}"
+}
+
+# The image is built on the first start and again whenever the files it is
+# made of change (a "git pull", an edit). The containers notice the new image
+# through its ID.
 IMAGE_ID=""
+AGENT_IMAGE=""
+AGENT_IMAGE_ID=""
 ensure_image() {
     [[ -z "${IMAGE_ID}" ]] || return 0
-    if ! IMAGE_ID="$(podman image inspect "${IMAGE}" --format '{{.Id}}' 2>/dev/null)"; then
-        build_image
+    local found
+    if [[ "${OFFLINE}" == 1 ]]; then
+        IMAGE_ID=offline
+    else
+        found="$(podman image inspect "${IMAGE}" --format '{{.Id}} {{index .Labels "ai.sandbox.source"}}' 2>/dev/null || true)"
+        if [[ -z "${found}" ]]; then
+            build_image >&2
+        elif [[ "${found#* }" != "$(source_id)" ]]; then
+            note "os arquivos da imagem mudaram desde que ela foi construída; reconstruindo..."
+            build_image >&2
+        fi
         IMAGE_ID="$(podman image inspect "${IMAGE}" --format '{{.Id}}')"
     fi
+    AGENT_IMAGE="${IMAGE}"
+    AGENT_IMAGE_ID="${IMAGE_ID}"
+}
+
+# Extra Fedora packages of one project, one name per line, kept on the host
+# (the agent cannot edit the list). Prints them sorted.
+packages_of() {
+    local file="$1" name list=()
+    [[ -f "${file}" ]] || return 0
+    while IFS= read -r name || [[ -n "${name}" ]]; do
+        [[ -n "${name}" ]] || continue
+        [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9+._-]*$ ]] || die "nome de pacote inválido em ${file}: ${name}"
+        list+=("${name}")
+    done < "${file}"
+    [[ "${#list[@]}" == 0 ]] || printf '%s\n' "${list[@]}" | LC_ALL=C sort -u
+}
+
+# The tag depends on the base image and on the list: a rebuild of the base or
+# a change in the list yields another image, and the sandbox is recreated.
+derived_tag() {
+    printf 'localhost/sandbox-ai:pkg-%s\n' "$(printf '%s\n%s\n' "${IMAGE_ID}" "$1" | sha256sum | cut -c1-12)"
+}
+
+# Derived images that no project asks for any more (old base, old list).
+prune_images() {
+    local wanted=" " file list tag
+    for file in "${STATE_ROOT}"/*/packages; do
+        [[ -f "${file}" ]] || continue
+        list="$(packages_of "${file}")" || continue
+        [[ -z "${list}" ]] || wanted+="$(derived_tag "${list}") "
+    done
+    while IFS= read -r tag; do
+        [[ -n "${tag}" && "${wanted}" != *" ${tag} "* ]] || continue
+        podman rmi "${tag}" >/dev/null 2>&1 || true
+    done < <(podman images --format '{{.Repository}}:{{.Tag}}' --filter 'reference=localhost/sandbox-ai:pkg-*')
+}
+
+# The image of the agent container: the base, or the base plus the packages
+# of this project. The network and helper containers always use the base.
+ensure_agent_image() {
+    ensure_image
+    [[ "${OFFLINE}" != 1 ]] || return 0
+    local list tag context
+    list="$(packages_of "${STATE_DIR}/packages")" || exit 1
+    [[ -n "${list}" ]] || return 0
+    tag="$(derived_tag "${list}")"
+    if ! AGENT_IMAGE_ID="$(podman image inspect "${tag}" --format '{{.Id}}' 2>/dev/null)"; then
+        note "instalando os pacotes deste projeto na imagem: ${list//$'\n'/ }"
+        context="$(mktemp -d)"
+        # Package names were validated by packages_of; the build context is empty.
+        if ! podman build --tag "${tag}" --label ai.sandbox.derived=1 --file - "${context}" >&2 <<EOF
+FROM ${IMAGE}
+USER root
+RUN dnf -y install ${list//$'\n'/ } && dnf clean all && rm -rf /var/cache/dnf /var/log/dnf*
+USER 1000:1000
+EOF
+        then
+            rmdir "${context}"
+            die "não foi possível instalar os pacotes deste projeto (confira os nomes com 'packages')."
+        fi
+        rmdir "${context}"
+        AGENT_IMAGE_ID="$(podman image inspect "${tag}" --format '{{.Id}}')"
+        prune_images
+    fi
+    AGENT_IMAGE="${tag}"
 }
 
 # IPv4 addresses of the host with their subnets (e.g. 203.0.113.7/24). The
@@ -279,8 +504,9 @@ host_networks() {
 }
 
 # A runaway build must not freeze the host: by default the sandbox gets 75%
-# of the RAM and all CPUs but one. Needs cgroup v2 with the memory and cpu
-# controllers delegated to the user; without them only pids_limit applies.
+# of the RAM, no swap beyond that, and all CPUs but one. Needs cgroup v2 with
+# the memory and cpu controllers delegated to the user; without them only
+# pids_limit applies.
 has_controller() {
     # "true v2 [cpu memory pids]" -> " v2  cpu memory pids  "
     local cgroups="${HOST_INFO#* }"
@@ -301,16 +527,48 @@ default_cpus() {
     printf '%s\n' "${count}"
 }
 
+# "6g", "5881m", "1024k", "123" -> bytes; 0 when it cannot be parsed.
+to_bytes() {
+    local value="${1,,}"
+    [[ "${value}" =~ ^([0-9]+)([bkmg]?)b?$ ]] || { printf '0\n'; return; }
+    case "${BASH_REMATCH[2]}" in
+        k) printf '%d\n' "$((10#${BASH_REMATCH[1]} * 1024))" ;;
+        m) printf '%d\n' "$((10#${BASH_REMATCH[1]} * 1024 * 1024))" ;;
+        g) printf '%d\n' "$((10#${BASH_REMATCH[1]} * 1024 * 1024 * 1024))" ;;
+        *) printf '%d\n' "$((10#${BASH_REMATCH[1]}))" ;;
+    esac
+}
+
+# Arguments shared by the helper containers that copy files (snapshots and
+# the isolated-mode copy): no network, read-only root, nothing but the mounts
+# given on each call.
+HELPER_ARGS=(
+    --rm
+    --network none
+    --read-only
+    --image-volume ignore
+    --user 0:0
+    --tz local
+    --security-opt label=disable
+    --security-opt no-new-privileges
+    --pids-limit 256
+)
+
 # Sets net_args and dev_args for the current workspace and profile.
 assemble() {
     local memory="${SANDBOX_MEMORY-$(default_memory)}" cpus="${SANDBOX_CPUS-$(default_cpus)}"
-    local net_limits=() dev_limits=()
+    local net_limits=() dev_limits=() workspace_mount=() memory_bytes=0
     # "0" or an empty value turns a limit off; a missing controller is
     # reported when the containers are created.
     limits_missing=""
     if has_controller memory; then
-        net_limits=(--memory 64m)
-        [[ -z "${memory}" || "${memory}" == 0 ]] || dev_limits+=(--memory "${memory}")
+        # --memory-swap equal to --memory: no swap on top of the limit, or a
+        # runaway process would eat the host's swap before being killed.
+        net_limits=(--memory 64m --memory-swap 64m)
+        if [[ -n "${memory}" && "${memory}" != 0 ]]; then
+            dev_limits+=(--memory "${memory}" --memory-swap "${memory}")
+            memory_bytes="$(to_bytes "${memory}")"
+        fi
     else
         limits_missing="memória"
     fi
@@ -318,6 +576,14 @@ assemble() {
         [[ -z "${cpus}" || "${cpus}" == 0 ]] || dev_limits+=(--cpus "${cpus}")
     else
         limits_missing+="${limits_missing:+ e }CPU"
+    fi
+    if [[ "${ISOLATED}" == 1 ]]; then
+        # The project itself is not mounted: /workspace is the copy, and the
+        # baseline kept next to it in the volume stays out of reach.
+        workspace_mount=(--mount "type=volume,src=${WORK_VOLUME},dst=/workspace,subpath=tree")
+    else
+        # Only the selected project is visible. Z relabels only on SELinux hosts.
+        workspace_mount=(--volume "${WORKSPACE_DIR}:/workspace:Z")
     fi
 
     # Owner of the network namespace. Its only job is to load the egress
@@ -353,7 +619,6 @@ assemble() {
         --health-retries 3
         --health-start-period 5s
         --entrypoint "${LIBEXEC}/netfilter"
-        "${extra_net_args[@]}"
     )
 
     # shellcheck disable=SC2054  # commas belong to option values
@@ -367,6 +632,8 @@ assemble() {
         --userns keep-id:uid=1000,gid=1000
         --init
         --workdir /workspace
+        # Same time zone as the host, so logs and commit dates make sense.
+        --tz local
         # Host proxy variables usually point to local addresses, which the
         # firewall rejects.
         --http-proxy=false
@@ -376,15 +643,18 @@ assemble() {
         --env XDG_CACHE_HOME=/home/podman/.cache
         --env XDG_RUNTIME_DIR=/run/user/1000
         --env "SANDBOX_PROFILE=${profile}"
+        --env "SANDBOX_ISOLATED=${ISOLATED}"
         --env TERM=xterm-256color
         --env COLORTERM=truecolor
         --label ai.sandbox.role=dev
         --label "ai.sandbox.instance=${INSTANCE}"
         --label "ai.sandbox.workspace=${WORKSPACE_DIR}"
         --label "ai.sandbox.profile=${profile}"
-        # Only the selected project is visible; no host HOME, SSH agent or
-        # host Podman socket is mounted. Z relabels only on SELinux hosts.
-        --volume "${WORKSPACE_DIR}:/workspace:Z"
+        --label "ai.sandbox.isolated=${ISOLATED}"
+        --label "ai.sandbox.memory=${memory_bytes}"
+        # The project (or its copy). No host HOME, SSH agent or host Podman
+        # socket is mounted.
+        "${workspace_mount[@]}"
         # The whole HOME persists (SSH keys, Git identity, toolchains, other
         # agents); the OpenCode volumes keep their names from older versions.
         --volume "${HOME_VOLUME}:/home/podman"
@@ -392,6 +662,9 @@ assemble() {
         --volume sandbox_opencode-data:/home/podman/.local/share/opencode
         --volume sandbox_opencode-cache:/home/podman/.cache/opencode
         --volume "${STORAGE_VOLUME}:/home/podman/.local/share/containers"
+        # The socket through which "sandbox forward" reaches servers of the
+        # sandbox; nothing of the host is in this volume.
+        --volume "${FORWARD_VOLUME}:${FORWARD_DIR}"
         # Cover the two remaining VOLUME declarations of the base image so
         # recreating the sandbox does not leak anonymous volumes. Rootful
         # Podman is unsupported; rootless storage is the named volume above.
@@ -414,14 +687,97 @@ assemble() {
     )
 }
 
+# Sets forward_args and forward_cmd for the pairs "HOST:SANDBOX". This
+# container has a network of its own to publish the ports, so it gets nothing
+# else: no capabilities, read-only root, and only the socket volume. It never
+# opens connections; it hands the ones it accepts to the sandbox (see
+# scripts/forward.py).
+assemble_forward() {
+    local pair limits=() ports=" "
+    ! has_controller memory || limits=(--memory 128m --memory-swap 128m)
+    # shellcheck disable=SC2054  # commas belong to option values
+    forward_args=(
+        --name "${FORWARD_NAME}"
+        # Stated, so that a containers.conf of the host cannot put this
+        # container in another network mode.
+        --network pasta
+        --user 1000:1000
+        --userns keep-id:uid=1000,gid=1000
+        --cap-drop ALL
+        --label io.containers.capabilities=
+        --read-only
+        --image-volume ignore
+        --security-opt no-new-privileges
+        --security-opt label=disable
+        --init
+        --pids-limit 256
+        "${limits[@]}"
+        # Lets the unprivileged relay listen on the same port number the
+        # server uses inside the sandbox, even below 1024.
+        --sysctl net.ipv4.ip_unprivileged_port_start=0
+        --label ai.sandbox.role=forward
+        --label "ai.sandbox.instance=${INSTANCE}"
+        --label "ai.sandbox.workspace=${WORKSPACE_DIR}"
+        --label "ai.sandbox.ports=$*"
+        --volume "${FORWARD_VOLUME}:${FORWARD_DIR}"
+        --entrypoint "${LIBEXEC}/forward"
+    )
+    forward_cmd=(listen)
+    for pair in "$@"; do
+        # Loopback only: the servers of an experiment are not for the LAN.
+        forward_args+=(--publish "127.0.0.1:${pair%%:*}:${pair##*:}")
+        if [[ "${ports}" != *" ${pair##*:} "* ]]; then
+            ports+="${pair##*:} "
+            forward_cmd+=("${pair##*:}")
+        fi
+    done
+}
+
+# run_forward PAIR...: creates the port-forwarding container, replacing the
+# one that exists.
+run_forward() {
+    assemble_forward "$@"
+    podman rm -f -t 2 --ignore "${FORWARD_NAME}" >/dev/null
+    podman run -d "${forward_args[@]}" "${IMAGE}" "${forward_cmd[@]}" >/dev/null
+}
+
+# The forwarding container outlives the sandbox. After a rebuild of the image
+# it is recreated with the same ports, so that it never keeps running an old
+# relay; after a reboot of the host it is started again.
+refresh_forward() {
+    [[ "${FWD_EXISTS}" == 1 ]] || return 0
+    local pair pairs=()
+    if [[ "${FWD_IMAGE}" != "${IMAGE_ID}" ]]; then
+        for pair in ${FWD_PORTS}; do
+            [[ ! "${pair}" =~ ^[0-9]{1,5}:[0-9]{1,5}$ ]] || pairs+=("${pair}")
+        done
+        if [[ "${#pairs[@]}" == 0 ]]; then
+            podman rm -f -t 2 --ignore "${FORWARD_NAME}" >/dev/null
+        elif ! run_forward "${pairs[@]}"; then
+            note "AVISO: não foi possível recriar o encaminhamento de portas com a imagem nova; rode 'forward' de novo."
+        fi
+    elif [[ "${FWD_RUNNING}" != true ]]; then
+        podman start "${FORWARD_NAME}" >/dev/null 2>&1 || true
+    fi
+}
+
+# Command of the network container: load the firewall denying the networks
+# the host has right now. "config" shows this same array.
+assemble_net_command() {
+    local nets
+    nets="$(host_networks)"
+    # shellcheck disable=SC2206  # one argument per network
+    net_command=(run ${nets})
+}
+
 # Identifies everything that requires recreating the containers: arguments,
-# image and the inodes of bind-mounted paths (a replaced socket or Xauthority
+# images and the inodes of bind-mounted paths (a replaced socket or Xauthority
 # file needs a fresh mount). The host networks are not part of it: the
 # firewall takes a new list without restarting anything.
 config_id() {
     local source
     {
-        printf '%s\n' "${net_args[@]}" -- "${dev_args[@]}" "${IMAGE_ID}"
+        printf '%s\n' "${net_args[@]}" -- "${dev_args[@]}" "${IMAGE_ID}" "${AGENT_IMAGE_ID}"
         for source in "${WORKSPACE_DIR}" "${bind_sources[@]}"; do
             if [[ -e "${source}" ]]; then
                 stat -c '%n=%d:%i' "${source}"
@@ -452,65 +808,157 @@ refresh_host_networks() {
         || die "o firewall de saída não respondeu; rode 'down' e tente de novo."
 }
 
+# Recreating a sandbox kills whatever runs in it. With sessions open (another
+# terminal, a detached agent) that needs a yes: from the terminal, or with
+# --recreate when there is no one to ask.
+confirm_recreate() {
+    local sessions="${DEV_SESSIONS:-0}" what
+    if [[ "${sessions}" == 0 ]] && podman exec "${NAME}" tmux has-session 2>/dev/null; then
+        sessions=1
+    fi
+    if [[ "${sessions}" == 0 || "${RECREATE}" == 1 ]]; then
+        note "recriando ${NAME} ($1); o que estiver rodando nele será encerrado."
+        return 0
+    fi
+    what="${NAME} precisa ser recriado ($1) e tem ${sessions} sessão(ões) aberta(s), que seriam encerradas"
+    if [[ -t 0 && -t 2 ]]; then
+        confirm "sandbox: ${what}. Recriar agora?" || die "cancelado; o sandbox em execução não foi alterado."
+    else
+        die "${what}. Feche-as ou repita com --recreate."
+    fi
+}
+
+# Less than 5 GiB left where Podman keeps images, volumes and snapshots.
+check_disk() {
+    [[ -n "${GRAPH_ROOT}" && -d "${GRAPH_ROOT}" ]] || return 0
+    local free
+    free="$(df --output=avail -B1M "${GRAPH_ROOT}" 2>/dev/null | tail -1 | tr -d ' ')" || return 0
+    if [[ "${free}" =~ ^[0-9]+$ && "${free}" -lt 5120 ]]; then
+        note "AVISO: só ${free} MiB livres em ${GRAPH_ROOT}, onde ficam imagens, volumes e snapshots. Veja 'status'; 'rm' e 'prune' liberam espaço."
+    fi
+}
+
+# Each sandbox is limited on its own; several at once can still add up to
+# more than the host has.
+warn_memory_total() {
+    has_controller memory || return 0
+    local total=0 count=0 value host
+    while read -r value; do
+        [[ "${value}" =~ ^[0-9]+$ && "${value}" -gt 0 ]] || continue
+        total=$((total + value))
+        count=$((count + 1))
+    done < <(podman ps --filter label=ai.sandbox.role=dev --format '{{.Label "ai.sandbox.memory"}}')
+    host="$(awk '$1 == "MemTotal:" { printf "%d", $2 * 1024 }' /proc/meminfo)"
+    if [[ "${count}" -gt 1 && "${total}" -gt "${host}" ]]; then
+        note "AVISO: os ${count} sandboxes em execução podem usar juntos $((total / 1048576)) MiB, mais que a memória do host ($((host / 1048576)) MiB). Pare os que não usa ('down') ou reduza SANDBOX_MEMORY."
+    fi
+}
+
+# "git commit" needs an author. Copies the name and e-mail of the host's
+# global Git config to the HOME of the sandbox, once, and only where the
+# sandbox has none. SANDBOX_GIT_IDENTITY=0 turns this off.
+seed_git_identity() {
+    [[ "${SANDBOX_GIT_IDENTITY:-1}" != 0 ]] || return 0
+    command -v git >/dev/null || return 0
+    local name email
+    name="$(git config --global user.name 2>/dev/null || true)"
+    email="$(git config --global user.email 2>/dev/null || true)"
+    [[ -n "${name}" && -n "${email}" ]] || return 0
+    podman exec -e "GIT_SEED_NAME=${name}" -e "GIT_SEED_EMAIL=${email}" "${NAME}" sh -c '
+        git config --global user.name >/dev/null 2>&1 || git config --global user.name "${GIT_SEED_NAME}"
+        git config --global user.email >/dev/null 2>&1 || git config --global user.email "${GIT_SEED_EMAIL}"
+    ' >/dev/null 2>&1 || true
+}
+
 start() {
     need_host
     resolve_workspace
-    ensure_image
+    ensure_agent_image
     assemble
-    local id nets
+    local id
     id="$(config_id)"
+    lock_instance
     read_state
+    resume_paused
+    check_disk
 
     if [[ "${DEV_RUNNING}" == true && "${NET_RUNNING}" == true \
           && "${DEV_CONFIG}" == "${id}" && "${NET_CONFIG}" == "${id}" ]]; then
         refresh_host_networks
+        refresh_forward
+        unlock_instance
         return
+    fi
+
+    # Before anything is removed or created: the copy and the note of the
+    # isolated mode must agree.
+    if [[ "${ISOLATED}" == 1 ]]; then
+        podman volume exists "${WORK_VOLUME}" \
+            || die "a cópia isolada deste projeto não existe mais (volume ${WORK_VOLUME}). Rode 'isolate' para refazê-la a partir do projeto, ou 'isolate off --discard' para voltar ao modo direto."
+    else
+        # The note lives on the host; without it (another XDG_CONFIG_HOME, a
+        # cleaned ~/.config) the agent would work straight on the project of
+        # someone who asked for a copy.
+        ! podman volume exists "${WORK_VOLUME}" \
+            || die "este projeto tem uma cópia isolada (volume ${WORK_VOLUME}), mas a marca do modo isolado sumiu do host. Rode 'isolate' para voltar a trabalhar nela, ou 'isolate off --discard' para jogá-la fora."
     fi
 
     if [[ "${INSTANCE_EXISTS}" == 1 ]]; then
         if [[ "${DEV_RUNNING}" == true ]]; then
-            note "recriando ${NAME} (configuração, imagem ou perfil mudou); sessões abertas nele serão encerradas."
+            confirm_recreate "configuração, imagem ou perfil mudou"
         fi
         remove_instance
     fi
 
-    note "workspace ${WORKSPACE_DIR} -> ${NAME} (${profile})"
+    note "workspace ${WORKSPACE_DIR} -> ${NAME} (${profile}$([[ "${ISOLATED}" != 1 ]] || printf ', modo isolado'))"
     [[ -z "${limits_missing}" ]] \
         || note "AVISO: sem limite de ${limits_missing} (cgroup v2 sem o controlador delegado ao usuário; veja 'doctor')."
-    nets="$(host_networks)"
+    [[ "${ISOLATED}" == 1 || ! -f "${WORKSPACE_DIR}/.git" ]] \
+        || note "AVISO: ${WORKSPACE_DIR} é um worktree ou submódulo; o repositório dele fica fora da pasta e o Git não vai funcionar no sandbox."
+    # What "prune" needs to tell which project an instance belongs to.
+    mkdir -p "${STATE_DIR}"
+    printf '%s\n' "${WORKSPACE_DIR}" >"${STATE_DIR}/workspace"
+
+    assemble_net_command
     # The agent container is only created after the rules are loaded. If the
     # network container fails or dies, the agent has no network (fail closed).
-    # shellcheck disable=SC2086  # one argument per network
     podman run -d "${net_args[@]}" --label "ai.sandbox.config-id=${id}" \
-        "${IMAGE}" run ${nets} >/dev/null
+        "${IMAGE}" "${net_command[@]}" >/dev/null
     if ! wait_firewall; then
         podman logs "${NET_NAME}" >&2 || true
         remove_instance
         die "o firewall de saída não carregou; o sandbox não foi iniciado."
     fi
-    if ! podman run -d "${dev_args[@]}" --label "ai.sandbox.config-id=${id}" "${IMAGE}" >/dev/null; then
+    if ! podman run -d "${dev_args[@]}" --label "ai.sandbox.config-id=${id}" "${AGENT_IMAGE}" >/dev/null; then
         remove_instance
         die "não foi possível criar o container ${NAME}."
     fi
+    seed_git_identity
+    warn_memory_total
+    refresh_forward
+    unlock_instance
 }
 
 # For commands that only need a shell inside the sandbox (shell, ai, run,
-# verify, exec): reuse a running GUI/ports sandbox of this workspace instead
-# of destroying it, as long as it uses the current image. A headless one goes
-# through the full start() check, so config changes are still applied.
+# verify, exec): reuse a running GUI sandbox of this workspace instead of
+# destroying it, as long as it uses the current image and mode. A headless one
+# goes through the full start() check, so config changes are still applied.
 start_any() {
     need_host
     resolve_workspace
-    ensure_image
+    ensure_agent_image
+    lock_instance
     read_state
-    if [[ "${DEV_RUNNING}" == true && "${NET_RUNNING}" == true \
-          && "${DEV_PROFILE}" != headless && "${DEV_IMAGE}" == "${IMAGE_ID}" ]]; then
+    resume_paused
+    if [[ "${DEV_RUNNING}" == true && "${NET_RUNNING}" == true && "${DEV_PROFILE}" != headless \
+          && "${DEV_IMAGE}" == "${AGENT_IMAGE_ID}" && "${DEV_ISOLATED}" == "${ISOLATED}" ]]; then
         refresh_host_networks
+        refresh_forward
+        unlock_instance
         return
     fi
     profile="headless"
     net_hostname="sandbox-ai"
-    extra_net_args=()
     extra_dev_args=()
     bind_sources=()
     start
@@ -525,42 +973,265 @@ in_sandbox() {
     podman exec "${flags[@]}" "${NAME}" "$@"
 }
 
-# ---------------------------------------------------------------------------
-# Workspace snapshots
-# ---------------------------------------------------------------------------
-
-# Helper container without network. The snapshot volume is never mounted in
-# the agent container, so the agent cannot damage the copies.
-snapshot_helper() {
-    local mount="$1"
-    shift
-    podman run --rm --network none --read-only --image-volume ignore --user 0:0 \
-        --security-opt label=disable --security-opt no-new-privileges --pids-limit 256 \
-        --env "SNAPSHOT_WORKSPACE=${WORKSPACE_DIR}" \
-        --volume "${mount}" --volume "${SNAPSHOT_VOLUME}:/snap" \
-        --entrypoint "${LIBEXEC}/snapshot" "${IMAGE}" "$@"
+# helper MOUNT... -- SCRIPT ARG...: runs a script of the image in a throwaway
+# container without network, with only the given mounts.
+helper() {
+    local mounts=() script
+    while [[ "$1" != -- ]]; do
+        mounts+=(--volume "$1")
+        shift
+    done
+    script="$2"
+    shift 2
+    podman run "${HELPER_ARGS[@]}" --env "SNAPSHOT_WORKSPACE=${WORKSPACE_DIR:-}" "${mounts[@]}" \
+        --entrypoint "${LIBEXEC}/${script}" "${IMAGE}" "$@"
 }
 
-snapshot_keep() {
-    local keep="${SANDBOX_SNAPSHOT_KEEP:-10}"
-    [[ "${keep}" =~ ^[0-9]+$ ]] || die "SANDBOX_SNAPSHOT_KEEP deve ser um número: ${keep}"
-    printf '%s\n' "$((10#${keep}))"
+# ---------------------------------------------------------------------------
+# Snapshots
+# ---------------------------------------------------------------------------
+
+# The snapshot volume is never mounted in the agent container, so the agent
+# cannot damage the copies.
+
+# number_setting VARIABLE DEFAULT: sets REPLY. Not used through $(...), where
+# a bad value would only end the subshell.
+number_setting() {
+    local value="${!1:-$2}"
+    [[ "${value}" =~ ^[0-9]+$ ]] || die "$1 deve ser um número: ${value}"
+    REPLY="$((10#${value}))"
 }
 
-# snapshot_now KEEP [strict]. Names are UTC timestamps, so their order does
-# not depend on the time zone or on daylight saving changes. "strict" fails
-# instead of keeping a copy from which some file is missing.
-snapshot_now() {
-    snapshot_helper "${WORKSPACE_DIR}:/src:ro" create "${INSTANCE}" "$(date -u +%Y%m%d-%H%M%S)" "$1" "${2:-}"
+# Mounts of the shared HOME for the "home" snapshot series (SSH keys, Git
+# identity, OpenCode login and configuration): home_mounts src|dst [ro].
+home_mounts() {
+    local base="/home-$1" suffix="${2:+:$2}"
+    printf '%s\n' "${HOME_VOLUME}:${base}/home${suffix}" \
+        "sandbox_opencode-config:${base}/opencode-config${suffix}" \
+        "sandbox_opencode-data:${base}/opencode-data${suffix}"
+}
+
+# snapshot_create SERIES KEEP REASON [strict]. SERIES is "project" (the
+# workspace), "copy" (the copy the agent works on in isolated mode), "work"
+# (whichever of the two the agent can change), "all" (the workspace and the
+# shared HOME), "session" ("work" and the shared HOME) or "home". Names are
+# UTC timestamps, so their order does not depend on the time zone or on
+# daylight saving changes. "strict" fails instead of keeping a copy from which
+# some file is missing.
+snapshot_create() {
+    local series="$1" keep="$2" reason="$3" strict="${4:-}" id="${INSTANCE}"
+    local mounts=("${SNAPSHOT_VOLUME}:/snap") extra=()
+    case "${series}" in
+        session|all) mapfile -t extra < <(home_mounts src ro) ;;
+    esac
+    case "${series}" in
+        all) series=project ;;
+        session|work)
+            series=project
+            [[ "${ISOLATED}" != 1 ]] || series=copy
+            ;;
+    esac
+    case "${series}" in
+        project) mounts+=("${WORKSPACE_DIR}:/src:ro") ;;
+        copy)
+            # In the snapshot script, the series "ID.copy" reads /work/tree.
+            id="${INSTANCE}.copy"
+            mounts+=("${WORK_VOLUME}:/work:ro")
+            ;;
+        home)
+            id=home
+            mapfile -t extra < <(home_mounts src ro)
+            ;;
+    esac
+    number_setting SANDBOX_SNAPSHOT_DAYS 14
+    helper "${mounts[@]}" "${extra[@]}" -- snapshot create "${id}" "$(date -u +%Y%m%d-%H%M%S)" \
+        "${keep}" "${REPLY}" "${reason}" "${strict}"
 }
 
 # Before every session in which an agent (or you) may change the workspace.
+# The sandbox is already up here, so the HOME volumes exist.
 snapshot_auto() {
     local keep
-    keep="$(snapshot_keep)"
-    if [[ "${keep}" -gt 0 ]]; then
-        snapshot_now "${keep}" >&2 \
-            || note "AVISO: o snapshot do workspace falhou; esta sessão não poderá ser desfeita com 'restore'."
+    number_setting SANDBOX_SNAPSHOT_KEEP 10
+    keep="${REPLY}"
+    [[ "${keep}" -gt 0 ]] || return 0
+    lock_instance
+    snapshot_create session "${keep}" "$1" >&2 \
+        || note "AVISO: o snapshot falhou; esta sessão não poderá ser desfeita com 'restore'."
+    unlock_instance
+}
+
+# While an interactive session runs, a snapshot every few minutes: a long
+# session is not a single restore point. Nothing is created when nothing
+# changed.
+PERIODIC_PID=""
+periodic_start() {
+    local minutes keep
+    number_setting SANDBOX_SNAPSHOT_INTERVAL 10
+    minutes="${REPLY}"
+    number_setting SANDBOX_SNAPSHOT_KEEP 10
+    keep="${REPLY}"
+    [[ "${minutes}" -gt 0 && "${keep}" -gt 0 ]] || return 0
+    (
+        timer=""
+        trap 'kill "${timer}" 2>/dev/null; exit 0' TERM INT HUP
+        while :; do
+            sleep "$((minutes * 60))" &
+            timer=$!
+            wait "${timer}" || exit 0
+            kill -0 "$$" 2>/dev/null || exit 0
+            if lock_instance nowait; then
+                snapshot_create work "${keep}" periódico || true
+                unlock_instance
+            fi
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    PERIODIC_PID=$!
+}
+
+periodic_stop() {
+    [[ -n "${PERIODIC_PID}" ]] || return 0
+    kill "${PERIODIC_PID}" 2>/dev/null || true
+    PERIODIC_PID=""
+}
+
+# Nothing in the sandbox runs while the copy of the isolated mode is compared
+# and changed: what the agent wrote in between would be taken for a difference
+# to undo. Undone when this script exits, however it exits.
+FROZEN=0
+freeze_agent() {
+    read_state
+    [[ "${DEV_RUNNING}" == true ]] || return 0
+    podman pause "${NAME}" >/dev/null 2>&1 \
+        || die "não foi possível pausar ${NAME} para mexer na cópia com segurança. Rode 'down' e repita."
+    FROZEN=1
+}
+
+thaw_agent() {
+    [[ "${FROZEN}" == 1 ]] || return 0
+    FROZEN=0
+    podman unpause "${NAME}" >/dev/null 2>&1 || true
+}
+trap 'periodic_stop; thaw_agent' EXIT
+
+# session REASON COMMAND...: snapshot, then the command inside the sandbox.
+session() {
+    local reason="$1" status=0
+    shift
+    if [[ "${ISOLATED}" == 1 ]]; then
+        note "modo isolado: o agente trabalha numa cópia; nada chega a ${WORKSPACE_DIR} antes de 'apply'. Os snapshots são da cópia (--copy)."
+    fi
+    snapshot_auto "${reason}"
+    periodic_start
+    in_sandbox "$@" || status=$?
+    periodic_stop
+    return "${status}"
+}
+
+# Options shared by snapshots, diff and restore.
+snap_home=0
+snap_copy=0
+snap_target=""
+snap_yes=0
+snap_patch=0
+snap_paths=()
+parse_snapshot_args() {
+    while [[ "$#" -gt 0 ]]; do
+        case "$1" in
+            --home) snap_home=1 ;;
+            --copy) snap_copy=1 ;;
+            -y|--yes) snap_yes=1 ;;
+            -p|--patch) snap_patch=1 ;;
+            --)
+                shift
+                snap_paths=("$@")
+                break
+                ;;
+            -*) die "opção desconhecida: $1" ;;
+            *)
+                [[ -z "${snap_target}" ]] || die "informe um snapshot só; os caminhos vêm depois de '--'."
+                snap_target="$1"
+                ;;
+        esac
+        shift
+    done
+}
+
+# Prepares a snapshot command: snap_id, the name of what it acts on, and the
+# mounts that expose it at /dst (or /home-dst) read-only and read-write.
+snap_id=""
+snap_subject=""
+snap_ro=()
+snap_rw=()
+snapshot_series() {
+    need_host
+    resolve_workspace
+    ensure_image
+    [[ "${snap_home}" != 1 || "${snap_copy}" != 1 ]] || die "use --home ou --copy, não os dois."
+    if [[ "${snap_copy}" == 1 ]]; then
+        [[ "${ISOLATED}" == 1 ]] || die "${WORKSPACE_DIR} não está em modo isolado; não há cópia."
+        podman volume exists "${WORK_VOLUME}" || die "a cópia isolada deste projeto não existe mais (volume ${WORK_VOLUME})."
+        snap_id="${INSTANCE}.copy"
+        snap_subject="cópia isolada de ${WORKSPACE_DIR}"
+        snap_ro=("${WORK_VOLUME}:/work:ro")
+        snap_rw=("${WORK_VOLUME}:/work")
+    elif [[ "${snap_home}" == 1 ]]; then
+        # Mounting a missing volume here would create it owned by root.
+        podman volume exists "${HOME_VOLUME}" || die "o HOME do sandbox ainda não existe; inicie um sandbox antes."
+        snap_id=home
+        snap_subject="HOME do sandbox"
+        mapfile -t snap_ro < <(home_mounts dst ro)
+        mapfile -t snap_rw < <(home_mounts dst)
+    else
+        snap_id="${INSTANCE}"
+        snap_subject="${WORKSPACE_DIR}"
+        snap_ro=("${WORKSPACE_DIR}:/dst:ro")
+        snap_rw=("${WORKSPACE_DIR}:/dst")
+    fi
+}
+
+# Sets snap_target to the chosen snapshot, or to the latest one.
+snapshot_target() {
+    local available=()
+    mapfile -t available < <(helper "${SNAPSHOT_VOLUME}:/snap" -- snapshot list "${snap_id}" | cut -f1)
+    [[ "${#available[@]}" -gt 0 ]] || die "nenhum snapshot ainda (${snap_subject})."
+    snap_target="${snap_target:-${available[-1]}}"
+}
+
+# ---------------------------------------------------------------------------
+# Isolated mode
+# ---------------------------------------------------------------------------
+
+# workcopy ACCESS COMMAND...: the project at /src, the copy at /work. ACCESS
+# is "read" (nothing is written), "copy" (only the copy is written) or
+# "apply" (the project is written too).
+workcopy() {
+    local access="$1"
+    shift
+    case "${access}" in
+        read) helper "${WORKSPACE_DIR}:/src:ro" "${WORK_VOLUME}:/work:ro" -- workcopy "$@" ;;
+        copy) helper "${WORKSPACE_DIR}:/src:ro" "${WORK_VOLUME}:/work" -- workcopy "$@" ;;
+        apply) helper "${WORKSPACE_DIR}:/src" "${WORK_VOLUME}:/work" -- workcopy "$@" ;;
+    esac
+}
+
+need_isolated() {
+    need_host
+    resolve_workspace
+    ensure_image
+    [[ "${ISOLATED}" == 1 ]] || die "${WORKSPACE_DIR} não está em modo isolado (veja 'isolate')."
+    podman volume exists "${WORK_VOLUME}" \
+        || die "a cópia isolada deste projeto não existe mais (volume ${WORK_VOLUME}). Rode 'isolate' para refazê-la a partir do projeto, ou 'isolate off --discard' para voltar ao modo direto."
+}
+
+# Stops the sandbox of this project before its /workspace changes kind.
+stop_for_mode_change() {
+    read_state
+    if [[ "${INSTANCE_EXISTS}" == 1 ]]; then
+        if [[ "${DEV_RUNNING}" == true ]]; then
+            confirm_recreate "o modo isolado vai mudar"
+        fi
+        remove_instance
     fi
 }
 
@@ -640,7 +1311,8 @@ configure_gui() {
         if [[ -n "${xauthority_file}" && -f "${xauthority_file}" && -r "${xauthority_file}" ]]; then
             xauthority_file="$(readlink -f -- "${xauthority_file}")"
             # FamilyLocal cookies are looked up using the client's hostname.
-            net_hostname="$(hostname)"
+            # uname is always there; the hostname command may not be.
+            net_hostname="$(uname -n)"
             extra_dev_args+=(
                 --env XAUTHORITY=/run/user/1000/.Xauthority
                 # Only the resolved cookie file, never the host HOME. Treat it
@@ -716,32 +1388,46 @@ configure_gui() {
 # ---------------------------------------------------------------------------
 
 show_status() {
-    local name state role prof ws found=0
-    while IFS='|' read -r name state role prof ws; do
+    local name state status role instance prof isolated ports ws line
+    local devs=() counters rejected
+    local -A net_of=() ports_of=()
+    while IFS='|' read -r name state status role instance prof isolated ports ws; do
         [[ -n "${name}" ]] || continue
-        if [[ "${found}" == 0 ]]; then
-            printf '%-36s %-28s %-14s %s\n' SANDBOX ESTADO PERFIL WORKSPACE
-            found=1
-        fi
-        [[ "${role}" == dev ]] || continue
-        printf '%-36s %-28s %-14s %s\n' "${name}" "${state}" "${prof}" "${ws}"
-        if is_running "${name}-net"; then
-            # Counters in rule order: IPv6, host networks, other local ranges.
-            podman exec "${name}-net" "${LIBEXEC}/netfilter" status 2>/dev/null \
-                | awk '/counter packets/ { n[++i] = $(NF - 6) }
-                       END { if (i == 3) printf "    firewall: pacotes rejeitados para IPv6 %s, redes do host %s, rede local %s\n", n[1], n[2], n[3]
-                             else print "    firewall: sem resposta do container de rede" }' \
-                || true
-        else
-            printf '    firewall: container de rede parado (o sandbox está sem rede)\n'
-        fi
+        case "${role}" in
+            dev) devs+=("${name}|${status}|${instance}|${prof}|${isolated}|${ws}") ;;
+            net) [[ "${state}" != running ]] || net_of["${instance}"]="${name}" ;;
+            forward) ports_of["${instance}"]="${ports}$([[ "${state}" == running ]] || printf ' (parado)')" ;;
+        esac
     done < <(podman ps -a --filter label=ai.sandbox.instance \
-        --format '{{.Names}}|{{.Status}}|{{.Label "ai.sandbox.role"}}|{{.Label "ai.sandbox.profile"}}|{{.Label "ai.sandbox.workspace"}}')
-    [[ "${found}" == 1 ]] || printf 'nenhum sandbox criado\n'
+        --format '{{.Names}}|{{.State}}|{{.Status}}|{{.Label "ai.sandbox.role"}}|{{.Label "ai.sandbox.instance"}}|{{.Label "ai.sandbox.profile"}}|{{.Label "ai.sandbox.isolated"}}|{{.Label "ai.sandbox.ports"}}|{{.Label "ai.sandbox.workspace"}}')
+
+    if [[ "${#devs[@]}" == 0 ]]; then
+        printf 'nenhum sandbox criado\n'
+    else
+        printf '%-36s %-28s %-14s %s\n' SANDBOX ESTADO PERFIL WORKSPACE
+    fi
+    for line in "${devs[@]}"; do
+        IFS='|' read -r name status instance prof isolated ws <<<"${line}"
+        printf '%-36s %-28s %-14s %s\n' "${name}" "${status}" "${prof}" "${ws}"
+        [[ "${isolated}" != 1 ]] \
+            || printf "    modo isolado: o agente trabalha numa cópia ('apply' leva as mudanças ao projeto)\n"
+        [[ -z "${ports_of[${instance}]:-}" ]] \
+            || printf '    portas em 127.0.0.1 (host:sandbox): %s\n' "${ports_of[${instance}]}"
+        if [[ -z "${net_of[${instance}]:-}" ]]; then
+            printf '    firewall: container de rede parado (o sandbox está sem rede)\n'
+            continue
+        fi
+        counters="$(podman exec "${net_of[${instance}]}" "${LIBEXEC}/netfilter" summary 2>/dev/null || true)"
+        awk '$1 == "ipv6" { v6 = $2; n++ } $1 == "host" { host = $2; n++ } $1 == "local" { lan = $2; n++ }
+             END { if (n == 3) printf "    firewall: pacotes rejeitados para IPv6 %s, redes do host %s, rede local %s\n", v6, host, lan
+                   else print "    firewall: sem resposta do container de rede" }' <<<"${counters}"
+        rejected="$(awk '$1 == "rejected" { printf "%s%s:%s/%s %s×", (n++ ? ", " : ""), $3, $5, $4, $2 } n == 8 { exit }' <<<"${counters}")"
+        [[ -z "${rejected}" ]] || printf '    destinos rejeitados: %s\n' "${rejected}"
+    done
 
     # Workspace, volumes and snapshots share the host disk.
     printf '\nDisco livre no armazenamento do Podman: %s\n' \
-        "$(df -h --output=avail,pcent "$(podman info --format '{{.Store.GraphRoot}}')" | tail -1 | awk '{print $1 " (" $2 " usado)"}')"
+        "$(df -h --output=avail,pcent "${GRAPH_ROOT}" | tail -1 | awk '{print $1 " (" $2 " usado)"}')"
     local volumes=() mounts=() volume
     mapfile -t volumes < <(podman volume ls --format '{{.Name}}' | grep '^sandbox_' || true)
     if [[ "${#volumes[@]}" -gt 0 ]]; then
@@ -759,24 +1445,38 @@ show_status() {
 host_doctor() {
     printf 'host: %s %s\n' "$(uname -s)" "$(uname -m)"
     printf 'user: uid=%s gid=%s\n' "$(id -u)" "$(id -g)"
-    command -v podman >/dev/null || die "Podman não encontrado no host."
+    type -P podman >/dev/null || die "Podman não encontrado no host."
     printf 'podman: '; podman --version
-    HOST_INFO="$(podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}')"
+    local info
+    info="$(podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}|{{.Store.GraphRoot}}')"
+    HOST_INFO="${info%%|*}"
+    GRAPH_ROOT="${info#*|}"
     printf 'rootless: %s\n' "${HOST_INFO%% *}"
     printf 'rede rootless: %s\n' "$(podman info --format '{{.Host.RootlessNetworkCmd}}')"
     printf '/dev/fuse: '; [[ -c /dev/fuse ]] && echo ok || echo ausente
     printf 'iproute2 (ip): '; command -v ip >/dev/null && echo ok || echo ausente
+    printf 'flock (um comando por vez em cada projeto): '; command -v flock >/dev/null && echo ok || echo 'ausente (sem trava)'
     printf 'cgroups: %s\n' "${HOST_INFO#* }"
     printf 'limite de memória: '
-    has_controller memory && echo "${SANDBOX_MEMORY-$(default_memory)}" \
+    has_controller memory && echo "${SANDBOX_MEMORY-$(default_memory)} (sem swap além disso)" \
         || echo 'indisponível (cgroup v2 sem o controlador memory delegado)'
     printf 'limite de CPUs: '
     has_controller cpu && echo "${SANDBOX_CPUS-$(default_cpus)}" \
         || echo 'indisponível (cgroup v2 sem o controlador cpu delegado)'
+    printf 'disco livre (%s): %s\n' "${GRAPH_ROOT}" \
+        "$(df -h --output=avail "${GRAPH_ROOT}" 2>/dev/null | tail -1 | tr -d ' ' || echo '?')"
     local nets
     nets="$(host_networks 2>/dev/null)" || nets='?'
     printf 'redes do host negadas no firewall: %s\n' "${nets}"
     printf 'imagem %s: ' "${IMAGE}"; podman image exists "${IMAGE}" && echo ok || echo "ausente (rode build)"
+    printf 'identidade do Git a copiar para o sandbox: '
+    if [[ "${SANDBOX_GIT_IDENTITY:-1}" == 0 ]]; then
+        echo 'desligada (SANDBOX_GIT_IDENTITY=0)'
+    elif [[ -n "$(git config --global user.name 2>/dev/null || true)" && -n "$(git config --global user.email 2>/dev/null || true)" ]]; then
+        echo 'nome e e-mail do Git global do host'
+    else
+        echo 'nenhuma (o Git do host não tem user.name e user.email globais)'
+    fi
     printf 'Wayland: '
     canonical_socket "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/${WAYLAND_DISPLAY:-wayland-0}" || echo 'não detectado'
     printf 'PipeWire: '
@@ -785,6 +1485,10 @@ host_doctor() {
     printf 'DRI render node: '; [[ -e /dev/dri/renderD128 ]] && echo ok || echo ausente
     printf 'WSLg vGPU: '; [[ -e /dev/dxg ]] && echo ok || echo ausente
 }
+
+# ---------------------------------------------------------------------------
+# Cleaning up
+# ---------------------------------------------------------------------------
 
 # Removes the containers of every instance, including the ones left by the
 # Compose-based versions of this project (services "dev" and "egress-proxy").
@@ -801,6 +1505,38 @@ remove_all() {
     podman network rm sandbox_internal sandbox_egress >/dev/null 2>&1 || true
 }
 
+# Everything an instance keeps outside the project folder: containers, nested
+# storage, forwarding socket, isolated copy, snapshots and the notes on the
+# host. The shared HOME and the project itself are not touched.
+purge_instance() {
+    local instance="$1" role names=() name volumes=()
+    for role in dev forward net; do
+        mapfile -t names < <(podman ps -a --filter "label=ai.sandbox.instance=${instance}" \
+            --filter "label=ai.sandbox.role=${role}" --format '{{.Names}}')
+        for name in "${names[@]}"; do
+            podman rm -f -v -t 2 --ignore "${name}" >/dev/null
+        done
+    done
+    mapfile -t volumes < <(podman volume ls --format '{{.Name}}' \
+        | grep -xE "sandbox_(podman-storage|forward|work)_${instance}" || true)
+    if [[ "${#volumes[@]}" -gt 0 ]]; then
+        podman volume rm "${volumes[@]}" >/dev/null
+    fi
+    if podman volume exists "${SNAPSHOT_VOLUME}"; then
+        if [[ -n "${IMAGE_ID}" ]]; then
+            helper "${SNAPSHOT_VOLUME}:/snap" -- snapshot remove "${instance}" "${instance}.copy"
+        else
+            note "AVISO: os snapshots de ${instance} ficaram no volume ${SNAPSHOT_VOLUME}: sem a imagem (rode 'build') não dá para apagá-los."
+        fi
+    fi
+    rm -rf -- "${STATE_ROOT:?}/${instance:?}"
+}
+
+# For the cleaning commands: use the image when it exists, never build it.
+find_image() {
+    IMAGE_ID="$(podman image inspect "${IMAGE}" --format '{{.Id}}' 2>/dev/null || true)"
+}
+
 # ---------------------------------------------------------------------------
 
 while [[ "$#" -gt 0 ]]; do
@@ -814,6 +1550,10 @@ while [[ "$#" -gt 0 ]]; do
             WORKSPACE_DIR="${1#--workspace=}"
             shift
             ;;
+        --recreate)
+            RECREATE=1
+            shift
+            ;;
         *) break ;;
     esac
 done
@@ -822,6 +1562,7 @@ command_name="${1:-help}"
 if [[ "$#" -gt 0 ]]; then
     shift
 fi
+[[ "${OFFLINE}" != 1 || "${command_name}" == config ]] || die "SANDBOX_OFFLINE só vale para o comando config."
 
 case "${command_name}" in
     build)
@@ -833,17 +1574,52 @@ case "${command_name}" in
         ;;
     shell)
         start_any
-        snapshot_auto
-        in_sandbox fish --login
+        session shell fish --login
         ;;
     ai)
+        detach=0
+        if [[ "${1:-}" == --detach ]]; then
+            detach=1
+            shift
+        fi
+        # Any agent installed in the HOME of the sandbox can take the place
+        # of OpenCode: SANDBOX_AI_CMD="claude", for example.
+        read -r -a ai_cmd <<<"${SANDBOX_AI_CMD:-opencode --standalone /workspace}"
+        [[ "${#ai_cmd[@]}" -gt 0 ]] || die "SANDBOX_AI_CMD está vazio."
         start_any
-        snapshot_auto
-        in_sandbox opencode --standalone /workspace "$@"
+        if [[ "${detach}" == 1 ]]; then
+            ! podman exec "${NAME}" tmux has-session -t ai 2>/dev/null \
+                || die "já há um agente em segundo plano neste sandbox; volte a ele com 'attach'."
+            [[ "${ISOLATED}" != 1 ]] \
+                || note "modo isolado: o agente trabalha numa cópia; nada chega a ${WORKSPACE_DIR} antes de 'apply'."
+            snapshot_auto ai
+            podman exec "${NAME}" tmux new-session -d -s ai -c /workspace "${ai_cmd[@]}" "$@"
+            note "agente em segundo plano. Para acompanhar: $(basename -- "$0") attach (Ctrl-b d sai sem encerrar)."
+        else
+            session ai "${ai_cmd[@]}" "$@"
+        fi
+        ;;
+    attach)
+        need_host
+        resolve_workspace
+        lock_instance
+        read_state
+        resume_paused
+        unlock_instance
+        podman exec "${NAME}" tmux has-session -t ai 2>/dev/null \
+            || die "nenhum agente em segundo plano neste sandbox; inicie um com 'ai --detach'."
+        refresh_host_networks
+        periodic_start
+        status=0
+        in_sandbox tmux attach-session -t ai || status=$?
+        periodic_stop
+        exit "${status}"
         ;;
     run)
         start_any
-        snapshot_auto
+        [[ "${ISOLATED}" != 1 ]] \
+            || note "modo isolado: o agente trabalha numa cópia; nada chega a ${WORKSPACE_DIR} antes de 'apply'."
+        snapshot_auto run
         podman exec -i "${NAME}" opencode run --standalone "$@"
         ;;
     exec)
@@ -856,13 +1632,10 @@ case "${command_name}" in
         start
         if [[ "${command_name}" == "gui-verify" ]]; then
             podman exec -e VERIFY_GUI=1 -e "VERIFY_PULL=${VERIFY_PULL:-1}" "${NAME}" sandbox-verify
+        elif [[ "${#GUI_ARGS[@]}" -gt 0 ]]; then
+            session gui "${GUI_ARGS[@]}"
         else
-            snapshot_auto
-            if [[ "${#GUI_ARGS[@]}" -gt 0 ]]; then
-                in_sandbox "${GUI_ARGS[@]}"
-            else
-                in_sandbox fish --login
-            fi
+            session gui fish --login
         fi
         ;;
     verify)
@@ -876,74 +1649,365 @@ case "${command_name}" in
         fi
         start_any
         SANDBOX_DEV_CONTAINER="${NAME}" SANDBOX_NET_CONTAINER="${NET_NAME}" \
-            SANDBOX_IMAGE="${IMAGE}" SANDBOX_STORAGE_VOLUME="${STORAGE_VOLUME}" \
+            SANDBOX_FORWARD_CONTAINER="${FORWARD_NAME}" \
+            SANDBOX_IMAGE="${IMAGE}" SANDBOX_AGENT_IMAGE="${AGENT_IMAGE}" \
+            SANDBOX_STORAGE_VOLUME="${STORAGE_VOLUME}" SANDBOX_FORWARD_VOLUME="${FORWARD_VOLUME}" \
+            SANDBOX_WORK_VOLUME="$([[ "${ISOLATED}" != 1 ]] || printf '%s' "${WORK_VOLUME}")" \
             "${ROOT_DIR}/scripts/validate.sh" "$@"
         ;;
-    ports)
-        port="${APP_PORT:-8080}"
-        [[ "${port}" =~ ^[0-9]+$ && "${port}" -ge 1 && "${port}" -le 65535 ]] || die "APP_PORT inválida: ${port}"
-        profile="headless-ports"
-        # The network container owns the namespace, so it publishes the port.
-        # Loopback only unless remote access is explicitly wanted.
-        extra_net_args+=(--publish "127.0.0.1:${port}:${port}")
-        start
+    forward|ports)
+        # "ports" is the old name: it published APP_PORT by recreating the
+        # sandbox.
+        [[ "${command_name}" != ports ]] || set -- "${APP_PORT:-8080}"
+        off=0
+        requested=()
+        for arg in "$@"; do
+            if [[ "${arg}" == --off ]]; then
+                off=1
+                continue
+            fi
+            [[ "${arg}" =~ ^(([0-9]{1,5}):)?([0-9]{1,5})$ ]] \
+                || die "porta inválida: ${arg} (use PORTA ou PORTA_DO_HOST:PORTA_DO_SANDBOX)."
+            host_port="$((10#${BASH_REMATCH[2]:-${BASH_REMATCH[3]}}))"
+            sandbox_port="$((10#${BASH_REMATCH[3]}))"
+            [[ "${host_port}" -ge 1 && "${host_port}" -le 65535 && "${sandbox_port}" -ge 1 && "${sandbox_port}" -le 65535 ]] \
+                || die "porta fora do intervalo 1-65535: ${arg}"
+            requested+=("${host_port}:${sandbox_port}")
+        done
+        need_host
+        resolve_workspace
+        if [[ "${off}" == 0 && "${#requested[@]}" == 0 ]]; then
+            read_state
+            if [[ -n "${FWD_PORTS}" ]]; then
+                printf 'Portas de %s em 127.0.0.1 (host:sandbox)%s: %s\n' "${NAME}" \
+                    "$([[ "${FWD_RUNNING}" == true ]] || printf ', paradas')" "${FWD_PORTS}"
+            else
+                printf 'Nenhuma porta de %s publicada. Exemplo: %s forward 8080\n' "${NAME}" "$(basename -- "$0")"
+            fi
+            exit 0
+        fi
+        if [[ "${off}" == 0 ]]; then
+            start_any
+        else
+            ensure_image
+        fi
+        # Read again under the lock: another "forward" may have just changed
+        # the list.
+        lock_instance
+        STATE_READ=0
+        read_state
+        read -r -a current <<<"${FWD_PORTS}"
+        wanted=()
+        if [[ "${off}" == 1 ]]; then
+            # --off alone drops every port; with ports, only those.
+            for pair in "${current[@]}"; do
+                for arg in "${requested[@]}"; do
+                    [[ "${pair%%:*}" != "${arg%%:*}" ]] || continue 2
+                done
+                [[ "${#requested[@]}" == 0 ]] || wanted+=("${pair}")
+            done
+        else
+            # A host port points to one place: a new request replaces it.
+            for pair in "${current[@]}"; do
+                for arg in "${requested[@]}"; do
+                    [[ "${pair%%:*}" != "${arg%%:*}" ]] || continue 2
+                done
+                wanted+=("${pair}")
+            done
+            wanted+=("${requested[@]}")
+        fi
+        if [[ "${#wanted[@]}" == 0 ]]; then
+            podman rm -f -t 2 --ignore "${FORWARD_NAME}" >/dev/null
+        elif ! run_forward "${wanted[@]}"; then
+            podman rm -f --ignore "${FORWARD_NAME}" >/dev/null
+            [[ "${#current[@]}" == 0 ]] || run_forward "${current[@]}" 2>/dev/null || true
+            die "não foi possível publicar as portas (em uso no host, ou abaixo de 1024?). As anteriores foram mantidas."
+        fi
+        if [[ "${off}" == 0 ]]; then
+            # The entrypoint restarts a relay that died; give it a moment.
+            relay=0
+            for _ in 1 2 3 4; do
+                if podman exec "${NAME}" "${LIBEXEC}/forward" ping 2>/dev/null; then
+                    relay=1
+                    break
+                fi
+                sleep 1
+            done
+            # The relay and the loop that restarts it were both killed.
+            [[ "${relay}" == 1 ]] || podman exec -d "${NAME}" "${LIBEXEC}/forward" serve >/dev/null
+        fi
+        if [[ "${#wanted[@]}" == 0 ]]; then
+            note "nenhuma porta de ${NAME} publicada."
+        else
+            for pair in "${wanted[@]}"; do
+                note "127.0.0.1:${pair%%:*} do host -> porta ${pair##*:} do sandbox"
+            done
+        fi
         ;;
     snapshot)
         need_host
         resolve_workspace
         ensure_image
-        snapshot_now "$(snapshot_keep)"
+        lock_instance
+        series=project
+        ! podman volume exists "${HOME_VOLUME}" || series=all
+        number_setting SANDBOX_SNAPSHOT_KEEP 10
+        keep="${REPLY}"
+        snapshot_create "${series}" "${keep}" manual
+        # In isolated mode, what the agent changes is the copy.
+        if [[ "${ISOLATED}" == 1 ]] && podman volume exists "${WORK_VOLUME}"; then
+            printf 'cópia isolada: '
+            snapshot_create copy "${keep}" manual
+        fi
         ;;
     snapshots)
-        need_host
-        resolve_workspace
-        ensure_image
-        printf 'Snapshots de %s (data e hora em UTC; o primeiro mostra o tamanho total e os demais, só o que mudou):\n' "${WORKSPACE_DIR}"
-        list="$(snapshot_helper "${WORKSPACE_DIR}:/src:ro" list "${INSTANCE}")"
+        parse_snapshot_args "$@"
+        snapshot_series
+        printf 'Snapshots: %s (o primeiro mostra o tamanho total e os demais, só o que mudou)\n' "${snap_subject}"
+        list="$(helper "${SNAPSHOT_VOLUME}:/snap" -- snapshot list "${snap_id}")"
         if [[ -n "${list}" ]]; then
-            printf '%s\n' "${list}" | sed 's/^/    /'
+            while IFS=$'\t' read -r name size when reason; do
+                printf '    %s  %s  %7s  %s\n' "${name}" "${when}" "${size}" "${reason}"
+            done <<<"${list}"
         else
             printf '    nenhum\n'
         fi
         ;;
-    restore)
-        target=""
-        assume_yes=0
-        for arg in "$@"; do
-            case "${arg}" in
-                -y|--yes) assume_yes=1 ;;
-                -*) die "opção desconhecida: ${arg}" ;;
-                *) target="${arg}" ;;
-            esac
-        done
-        need_host
-        resolve_workspace
-        ensure_image
-        mapfile -t available < <(snapshot_helper "${WORKSPACE_DIR}:/src:ro" list "${INSTANCE}" | cut -f1)
-        [[ "${#available[@]}" -gt 0 ]] || die "nenhum snapshot para ${WORKSPACE_DIR}."
-        target="${target:-${available[-1]}}"
-        changes="$(snapshot_helper "${WORKSPACE_DIR}:/dst:ro" diff "${INSTANCE}" "${target}")" \
-            || die "não foi possível comparar com o snapshot ${target}."
+    diff)
+        parse_snapshot_args "$@"
+        snapshot_series
+        snapshot_target
+        action="diff"
+        [[ "${snap_patch}" != 1 ]] || action="patch"
+        changes="$(helper "${SNAPSHOT_VOLUME}:/snap" "${snap_ro[@]}" -- snapshot "${action}" "${snap_id}" "${snap_target}" "${snap_paths[@]}")" \
+            || die "não foi possível comparar com o snapshot ${snap_target}."
         if [[ -z "${changes}" ]]; then
-            note "o workspace já está idêntico ao snapshot ${target}. Para voltar mais, escolha outro em 'snapshots'."
+            note "nada mudou desde o snapshot ${snap_target} (${snap_subject})."
+        elif [[ "${snap_patch}" == 1 ]]; then
+            printf '%s\n' "${changes}"
+        else
+            # The list says what "restore" would do; read it the other way round.
+            printf 'Mudanças desde o snapshot %s (%s):\n' "${snap_target}" "${snap_subject}"
+            sed -E 's/^\*deleting +/    criado     /; t; s/^[^ ]*\+{9} +/    apagado    /; t; s/^[^ ]+ +/    alterado   /' <<<"${changes}"
+        fi
+        ;;
+    restore)
+        parse_snapshot_args "$@"
+        snapshot_series
+        snapshot_target
+        changes="$(helper "${SNAPSHOT_VOLUME}:/snap" "${snap_ro[@]}" -- snapshot diff "${snap_id}" "${snap_target}" "${snap_paths[@]}")" \
+            || die "não foi possível comparar com o snapshot ${snap_target}."
+        if [[ -z "${changes}" ]]; then
+            note "nada a restaurar: ${snap_subject} já está igual ao snapshot ${snap_target}. Para voltar mais, escolha outro em 'snapshots'."
             exit 0
         fi
         removed="$(grep -c '^\*deleting' <<<"${changes}" || true)"
         total="$(grep -c '' <<<"${changes}")"
-        printf 'Restaurar %s para o snapshot %s:\n' "${WORKSPACE_DIR}" "${target}"
+        printf 'Restaurar para o snapshot %s (%s)%s:\n' "${snap_target}" "${snap_subject}" \
+            "$([[ "${#snap_paths[@]}" == 0 ]] || printf ' (só %s)' "${snap_paths[*]}")"
         printf '    itens que voltam ao estado do snapshot: %d; criados depois dele, que serão apagados: %d\n' \
             "$((total - removed))" "${removed}"
         sed -n '1,15p' <<<"${changes}" | sed -E 's/^\*deleting +/    apagar    /; t; s/^[^ ]+ +/    restaurar /'
         [[ "${total}" -le 15 ]] || printf '    ... e mais %d\n' "$((total - 15))"
-        if [[ "${assume_yes}" != 1 ]]; then
-            read -r -p 'O estado atual será guardado antes. Continuar? [s/N] ' answer
-            [[ "${answer}" == [sSyY]* ]] || die "cancelado"
+        if [[ "${snap_yes}" != 1 ]]; then
+            confirm 'O estado atual será guardado antes. Continuar?' || die "cancelado"
         fi
+        lock_instance
         # Keep the current state first, so the restore itself can be undone.
         # Without a complete copy of it nothing is restored: the restore
         # deletes what is not in the chosen snapshot.
-        snapshot_now 0 strict >&2 || die "não foi possível guardar o estado atual por inteiro; nada foi restaurado."
-        snapshot_helper "${WORKSPACE_DIR}:/dst" restore "${INSTANCE}" "${target}"
+        series=project
+        [[ "${snap_home}" != 1 ]] || series=home
+        [[ "${snap_copy}" != 1 ]] || series=copy
+        snapshot_create "${series}" 0 'antes de restaurar' strict >&2 \
+            || die "não foi possível guardar o estado atual por inteiro; nada foi restaurado."
+        helper "${SNAPSHOT_VOLUME}:/snap" "${snap_rw[@]}" -- snapshot restore "${snap_id}" "${snap_target}" "${snap_paths[@]}"
+        ;;
+    isolate)
+        need_host
+        resolve_workspace
+        ensure_image
+        case "${1:-}" in
+            "")
+                created=1
+                ! podman volume exists "${WORK_VOLUME}" || created=0
+                if [[ "${ISOLATED}" == 1 && "${created}" == 0 ]]; then
+                    note "${WORKSPACE_DIR} já está em modo isolado."
+                    exit 0
+                fi
+                lock_instance
+                stop_for_mode_change
+                if [[ "${created}" == 1 ]]; then
+                    note "copiando ${WORKSPACE_DIR} para o volume ${WORK_VOLUME}..."
+                    podman volume create "${WORK_VOLUME}" >/dev/null
+                fi
+                # A copy that already exists (the note on the host was lost)
+                # is kept as it is, with what was not applied yet.
+                if ! workcopy copy init; then
+                    [[ "${created}" == 0 ]] || podman volume rm "${WORK_VOLUME}" >/dev/null 2>&1 || true
+                    die "não foi possível criar a cópia; o projeto continua em modo direto."
+                fi
+                mkdir -p "${STATE_DIR}"
+                printf '%s\n' "${WORKSPACE_DIR}" >"${STATE_DIR}/workspace"
+                : >"${STATE_DIR}/isolated"
+                note "modo isolado ligado: o agente trabalha numa cópia e nada chega ao projeto antes de 'apply'."
+                ;;
+            off)
+                [[ "${2:-}" == "" || "${2:-}" == --discard ]] || die "isolate off aceita somente --discard."
+                has_copy=0
+                ! podman volume exists "${WORK_VOLUME}" || has_copy=1
+                if [[ "${ISOLATED}" != 1 && ( "${has_copy}" == 0 || "${2:-}" != --discard ) ]]; then
+                    note "${WORKSPACE_DIR} não está em modo isolado."
+                    exit 0
+                fi
+                pending_copy() {
+                    local status=0 summary
+                    summary="$(workcopy read status)" || status=$?
+                    [[ "${status}" != 0 || "${summary}" == *conflitos* || "${summary}" == *'não dá para aplicar'* ]] || return 1
+                    printf '%s\n' "${summary}" >&2
+                }
+                refused="a cópia tem mudanças que não foram levadas ao projeto. Rode 'apply', ou repita com --discard para jogá-las fora."
+                check=0
+                [[ "${2:-}" == --discard || "${has_copy}" == 0 ]] || check=1
+                # Before stopping anything, so that a refusal changes nothing.
+                [[ "${check}" == 0 ]] || ! pending_copy || die "${refused}"
+                lock_instance
+                stop_for_mode_change
+                # Again with the agent stopped: it may have written meanwhile.
+                [[ "${check}" == 0 ]] || ! pending_copy \
+                    || die "${refused} O sandbox foi parado; ele volta, ainda em modo isolado, no próximo comando."
+                podman volume rm --force "${WORK_VOLUME}" >/dev/null 2>&1 || true
+                # The snapshots of the copy go with the copy.
+                ! podman volume exists "${SNAPSHOT_VOLUME}" \
+                    || helper "${SNAPSHOT_VOLUME}:/snap" -- snapshot remove "${INSTANCE}.copy"
+                rm -f -- "${STATE_DIR}/isolated"
+                note "modo isolado desligado: o agente volta a trabalhar direto em ${WORKSPACE_DIR}."
+                ;;
+            *) die "uso: isolate [off [--discard]]" ;;
+        esac
+        ;;
+    apply)
+        assume_yes=0
+        dry_run=0
+        status_args=()
+        paths=()
+        for arg in "$@"; do
+            case "${arg}" in
+                -y|--yes) assume_yes=1 ;;
+                -n|--dry-run) dry_run=1 ;;
+                -p|--patch) status_args+=(--patch) ;;
+                --) ;;
+                -*) die "opção desconhecida: ${arg}" ;;
+                *) paths+=("${arg}") ;;
+            esac
+        done
+        need_isolated
+        # compute_plan [--patch]: sets plan (its text), plan_status (10: there
+        # are changes of the agent to take to the project) and digest (what
+        # identifies the plan).
+        compute_plan() {
+            plan_status=0
+            plan="$(workcopy read status --digest "$@" "${paths[@]}")" || plan_status=$?
+            digest="$(sed -n '$s/^workcopy-plan //p' <<<"${plan}")"
+            [[ -z "${digest}" ]] || plan="$(sed '$d' <<<"${plan}")"
+            if [[ "${plan_status}" != 0 && "${plan_status}" != 10 ]]; then
+                [[ -z "${plan}" ]] || printf '%s\n' "${plan}"
+                exit "${plan_status}"
+            fi
+            [[ -n "${digest}" ]] || die "não foi possível identificar o plano; nada foi aplicado."
+        }
+        question="O estado atual de ${WORKSPACE_DIR} será guardado antes. Aplicar?"
+        shown=""
+        if [[ "${dry_run}" == 1 || "${assume_yes}" != 1 ]]; then
+            compute_plan "${status_args[@]}"
+            printf '%s\n' "${plan}"
+            [[ "${dry_run}" == 0 ]] || exit 0
+            shown="${digest}"
+            [[ "${plan_status}" != 10 ]] || confirm "${question}" || die "cancelado"
+        fi
+        lock_instance
+        # The plan that is applied is computed with the agent paused, so
+        # nothing it is writing is lost or taken by half. If it is not the
+        # plan that was shown, it is shown and confirmed again.
+        freeze_agent
+        compute_plan
+        if [[ "${digest}" != "${shown}" ]]; then
+            [[ -z "${shown}" ]] || note "a cópia mudou enquanto você decidia. Com o sandbox pausado, o plano agora é:"
+            printf '%s\n' "${plan}"
+            [[ "${assume_yes}" == 1 || "${plan_status}" != 10 ]] || confirm "${question}" || die "cancelado"
+        fi
+        if [[ "${plan_status}" == 10 ]]; then
+            # As in restore: without a complete copy of the project as it is
+            # now, nothing is applied.
+            snapshot_create project 0 'antes de aplicar' strict >&2 \
+                || die "não foi possível guardar o estado atual do projeto; nada foi aplicado."
+        fi
+        # The copy changes too (what changed in the project comes to it).
+        snapshot_create copy 0 'antes de aplicar' >&2 \
+            || note "AVISO: o snapshot da cópia falhou; o que este apply mudar nela não poderá ser desfeito."
+        workcopy apply apply "--expect=${digest}" "${paths[@]}"
+        ;;
+    discard)
+        assume_yes=0
+        for arg in "$@"; do
+            case "${arg}" in
+                -y|--yes) assume_yes=1 ;;
+                *) die "opção desconhecida: ${arg}" ;;
+            esac
+        done
+        need_isolated
+        status=0
+        workcopy read status || status=$?
+        [[ "${status}" == 0 || "${status}" == 10 ]] || exit "${status}"
+        if [[ "${assume_yes}" != 1 ]]; then
+            confirm 'Jogar fora as mudanças do agente e deixar a cópia igual ao projeto?' || die "cancelado"
+        fi
+        lock_instance
+        freeze_agent
+        # A discard by mistake can be undone with "restore --copy".
+        snapshot_create copy 0 'antes de descartar' strict >&2 \
+            || die "não foi possível guardar a cópia como está; nada foi descartado."
+        workcopy copy discard
+        ;;
+    packages)
+        resolve_workspace
+        action="${1:-list}"
+        [[ "$#" -eq 0 ]] || shift
+        file="${STATE_DIR}/packages"
+        package_list="$(packages_of "${file}")" || exit 1
+        case "${action}" in
+            list)
+                if [[ -n "${package_list}" ]]; then
+                    printf 'Pacotes extras de %s:\n%s\n' "${WORKSPACE_DIR}" "$(sed 's/^/    /' <<<"${package_list}")"
+                else
+                    printf 'Nenhum pacote extra para %s. Exemplo: %s packages add chromium\n' "${WORKSPACE_DIR}" "$(basename -- "$0")"
+                fi
+                exit 0
+                ;;
+            add|remove)
+                [[ "$#" -gt 0 ]] || die "packages ${action} requer ao menos um nome de pacote."
+                for name in "$@"; do
+                    [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9+._-]*$ ]] || die "nome de pacote inválido: ${name}"
+                done
+                mkdir -p "${STATE_DIR}"
+                printf '%s\n' "${WORKSPACE_DIR}" >"${STATE_DIR}/workspace"
+                if [[ "${action}" == add ]]; then
+                    # shellcheck disable=SC2086  # one name per line
+                    printf '%s\n' ${package_list} "$@" | LC_ALL=C sort -u >"${file}.tmp"
+                else
+                    { [[ -z "${package_list}" ]] || printf '%s\n' "${package_list}"; } \
+                        | { grep -vxF -f <(printf '%s\n' "$@") || true; } >"${file}.tmp"
+                fi
+                mv -- "${file}.tmp" "${file}"
+                if [[ -s "${file}" ]]; then
+                    note "pacotes deste projeto: $(xargs <"${file}"). Vale no próximo 'up', 'shell' ou 'ai': a imagem do projeto é refeita e o sandbox, recriado."
+                else
+                    rm -f -- "${file}"
+                    note "nenhum pacote extra. No próximo 'up', 'shell' ou 'ai' o sandbox volta à imagem base."
+                fi
+                ;;
+            *) die "uso: packages [add|remove PACOTE...]" ;;
+        esac
         ;;
     status)
         need_host
@@ -955,42 +2019,171 @@ case "${command_name}" in
         podman logs -f --names "${NET_NAME}" "${NAME}"
         ;;
     config)
+        # config [--argv] [--gui [opções do gui]]
+        argv=0
+        if [[ "${1:-}" == --argv ]]; then
+            argv=1
+            shift
+        fi
+        if [[ "${1:-}" == --gui ]]; then
+            shift
+            configure_gui "$@"
+        elif [[ "$#" -gt 0 ]]; then
+            die "uso: config [--argv] [--gui [opções do gui]]"
+        fi
         need_host
         resolve_workspace
+        ensure_agent_image
         assemble
-        printf 'workspace: %s\ninstância: %s\nimagem: %s\n' "${WORKSPACE_DIR}" "${INSTANCE}" "${IMAGE}"
-        printf '\npodman run -d (rede):\n'
+        assemble_forward 8080:8080
+        assemble_net_command
+        if [[ "${argv}" == 1 ]]; then
+            # One argument per line, for scripts/validate.sh.
+            printf '[instance]\n%s\n' "${INSTANCE}"
+            printf '[net]\n'; printf '%s\n' "${net_args[@]}"
+            printf '[net-command]\n'; printf '%s\n' "${net_command[@]}"
+            printf '[agent]\n'; printf '%s\n' "${dev_args[@]}"
+            printf '[helper]\n'; printf '%s\n' "${HELPER_ARGS[@]}"
+            printf '[forward]\n'; printf '%s\n' "${forward_args[@]}"
+            exit 0
+        fi
+        printf 'workspace: %s\ninstância: %s\nimagem: %s\nmodo isolado: %s\n' "${WORKSPACE_DIR}" "${INSTANCE}" "${AGENT_IMAGE}" \
+            "$([[ "${ISOLATED}" == 1 ]] && echo sim || echo não)"
+        printf '\nContainer de rede, comando "%s":\n' "${net_command[*]}"
         printf '    %s\n' "${net_args[@]}"
-        printf '\npodman run -d (agente):\n'
+        printf '\nContainer do agente:\n'
         printf '    %s\n' "${dev_args[@]}"
+        printf '\nAuxiliares de snapshots e da cópia isolada, mais os mounts de cada operação:\n'
+        printf '    %s\n' "${HELPER_ARGS[@]}"
+        printf '\nEncaminhador de portas (exemplo: forward 8080):\n'
+        printf '    %s\n' "${forward_args[@]}"
         ;;
     doctor)
         host_doctor
         ;;
     down)
+        need_host
         case "${1:-}" in
             --all)
                 remove_all
                 ;;
             "")
                 resolve_workspace
+                lock_instance
+                podman rm -f -t 2 --ignore "${FORWARD_NAME}" >/dev/null
                 remove_instance
                 ;;
-            *) die "down aceita somente --all. Para excluir volumes, use reset." ;;
+            *) die "down aceita somente --all. Para apagar os dados do projeto, use rm." ;;
         esac
         ;;
+    rm)
+        [[ "${1:-}" == "" || "${1:-}" == -y || "${1:-}" == --yes ]] || die "rm aceita somente --yes."
+        need_host
+        resolve_workspace
+        find_image
+        printf 'Isto apaga o que o sandbox guarda fora de %s:\n' "${WORKSPACE_DIR}" >&2
+        printf '    os containers, as imagens e os distroboxes aninhados, os snapshots%s\n' \
+            "$([[ "${ISOLATED}" != 1 ]] || printf ',\n    a cópia isolada (com as mudanças do agente que não passaram por apply)')" >&2
+        printf '    e a lista de pacotes do projeto. A pasta do projeto e o HOME do sandbox não são tocados.\n' >&2
+        if [[ "${1:-}" == "" ]]; then
+            confirm 'Continuar?' || die "cancelado"
+        fi
+        lock_instance
+        purge_instance "${INSTANCE}"
+        note "dados de ${INSTANCE} apagados."
+        ;;
+    prune)
+        [[ "${1:-}" == "" || "${1:-}" == -y || "${1:-}" == --yes ]] || die "prune aceita somente --yes."
+        need_host
+        find_image
+        # Where each instance came from: the notes on the host, the labels of
+        # its containers and the snapshots.
+        declare -A workspace_of=()
+        instances=()
+        for file in "${STATE_ROOT}"/*/workspace; do
+            [[ -f "${file}" ]] || continue
+            workspace_of["$(basename -- "$(dirname -- "${file}")")"]="$(<"${file}")"
+        done
+        while IFS='|' read -r instance ws; do
+            [[ -z "${instance}" || -n "${workspace_of[${instance}]:-}" ]] || workspace_of["${instance}"]="${ws}"
+        done < <(podman ps -a --filter label=ai.sandbox.instance \
+            --format '{{.Label "ai.sandbox.instance"}}|{{.Label "ai.sandbox.workspace"}}')
+        if [[ -n "${IMAGE_ID}" ]] && podman volume exists "${SNAPSHOT_VOLUME}"; then
+            while IFS=$'\t' read -r instance ws _; do
+                instance="${instance%.copy}"
+                [[ "${instance}" != home && "${ws}" == /* && -z "${workspace_of[${instance}]:-}" ]] || continue
+                workspace_of["${instance}"]="${ws}"
+            done < <(helper "${SNAPSHOT_VOLUME}:/snap" -- snapshot instances)
+        fi
+        mapfile -t instances < <({
+            [[ "${#workspace_of[@]}" == 0 ]] || printf '%s\n' "${!workspace_of[@]}"
+            podman volume ls --format '{{.Name}}' | sed -nE 's/^sandbox_(podman-storage|forward|work)_(.+)$/\2/p'
+        } | LC_ALL=C sort -u)
+        stale=()
+        unsure=0
+        for instance in "${instances[@]}"; do
+            [[ "${instance}" =~ ^[a-z0-9][a-z0-9-]*-[0-9a-f]{8}$ ]] || continue
+            ws="${workspace_of[${instance}]:-}"
+            if [[ -z "${ws}" ]]; then
+                note "${instance}: sem registro do projeto; não removido (use 'rm' dentro do projeto)."
+            elif [[ ! -d "${ws}" ]]; then
+                parent="$(dirname -- "${ws}")"
+                # A folder deleted from a place that is still there and has
+                # other things in it. A missing or empty parent is also what
+                # an unmounted disk or a share that is down looks like.
+                if [[ "${1:-}" != "" && -z "$(find "${parent}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+                    unsure=$((unsure + 1))
+                    note "${instance}: ${parent} está vazia ou inacessível (disco desmontado?); não removido com --yes."
+                    continue
+                fi
+                stale+=("${instance}")
+                printf '    %s  (%s não existe mais)\n' "${instance}" "${ws}" >&2
+            fi
+        done
+        [[ "${unsure}" == 0 ]] || note "para decidir sobre esses ${unsure}, rode 'prune' sem --yes."
+        if [[ "${#stale[@]}" == 0 ]]; then
+            note "nenhum projeto sem pasta."
+        else
+            printf 'Os projetos acima não têm mais pasta (ou ela está num disco desmontado). Isto apaga os\n' >&2
+            printf 'containers, o armazenamento aninhado, os snapshots e a cópia isolada de cada um.\n' >&2
+            if [[ "${1:-}" == "" ]]; then
+                confirm 'Continuar?' || die "cancelado"
+            fi
+            for instance in "${stale[@]}"; do
+                purge_instance "${instance}"
+            done
+            note "${#stale[@]} projeto(s) removido(s)."
+        fi
+        # Images built for package lists that no project has any more.
+        [[ -z "${IMAGE_ID}" ]] || prune_images
+        ;;
     reset)
-        printf 'Isto apaga TODOS os sandboxes, as credenciais do OpenCode, o HOME persistente\n' >&2
-        printf 'e os containers/imagens aninhados de todos os projetos. Os workspaces e os\n' >&2
-        printf 'snapshots (volume %s) não são tocados.\n' "${SNAPSHOT_VOLUME}" >&2
+        need_host
+        printf 'Isto apaga TODOS os sandboxes, as credenciais do OpenCode, o HOME persistente,\n' >&2
+        printf 'os containers/imagens aninhados e as cópias isoladas (com as mudanças não aplicadas)\n' >&2
+        printf 'de todos os projetos, e as cópias dessas credenciais guardadas nos snapshots.\n' >&2
+        printf 'Os workspaces e os snapshots dos projetos e das cópias isoladas (volume %s)\n' "${SNAPSHOT_VOLUME}" >&2
+        printf 'não são tocados. Um projeto em modo isolado continua nele: rode isolate para refazer a cópia.\n' >&2
         read -r -p 'Digite RESET para confirmar: ' answer
         [[ "${answer}" == "RESET" ]] || die "cancelado"
         remove_all
         mapfile -t volumes < <(podman volume ls --format '{{.Name}}' \
-            | grep -E '^sandbox_(home|opencode-(config|data|cache)|podman-storage(_.+)?)$' || true)
+            | grep -E '^sandbox_(home|opencode-(config|data|cache)|podman-storage(_.+)?|forward_.+|work_.+)$' || true)
         if [[ "${#volumes[@]}" -gt 0 ]]; then
             podman volume rm "${volumes[@]}"
         fi
+        # The copies of the credentials go with the credentials.
+        if podman volume exists "${SNAPSHOT_VOLUME}"; then
+            find_image
+            if [[ -n "${IMAGE_ID}" ]]; then
+                helper "${SNAPSHOT_VOLUME}:/snap" -- snapshot remove home
+            else
+                note "AVISO: as cópias das credenciais do HOME continuam no volume ${SNAPSHOT_VOLUME}: sem a imagem (rode 'build') não dá para apagá-las."
+            fi
+        fi
+        # The notes of the isolated mode stay: a project that asked for a
+        # copy does not silently go back to the direct mode ("start" stops and
+        # tells how to make the copy again).
         ;;
     help|-h|--help)
         usage

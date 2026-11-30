@@ -18,6 +18,23 @@ Para automação não interativa:
 ./sandbox run "Explique a arquitetura e aponte riscos sem editar arquivos"
 ```
 
+Para deixar o agente trabalhando e fechar o terminal:
+
+```bash
+./sandbox ai --detach     # roda dentro de um tmux no sandbox
+./sandbox attach          # volta a ele; Ctrl-b d sai sem encerrar
+```
+
+Enquanto houver um agente em segundo plano, o `sandbox` não recria o container sem perguntar (ou sem `--recreate`). Os snapshots periódicos só são feitos enquanto um `ai` ou `attach` estiver aberto no terminal.
+
+### Outro agente
+
+O comando `ai` abre o que estiver em `SANDBOX_AI_CMD` (padrão `opencode --standalone /workspace`). Para usar outro agente de linha de comando, instale-o no `HOME` do sandbox (`npm install -g`, por exemplo) e defina a variável no ambiente ou em `blackbox/.env`. As permissões descritas abaixo são do OpenCode; outro agente segue as próprias regras, e a barreira continua sendo o container. O comando `run` é sempre do OpenCode.
+
+### Commits e push
+
+O nome e o e-mail de autor do Git do host são copiados para o sandbox no primeiro uso (`SANDBOX_GIT_IDENTITY=0` desliga), então o agente consegue fazer commits. O fluxo recomendado é: **o agente faz os commits, você revisa e dá o push pelo host**. A pasta é a mesma, os commits já estão no seu repositório, e nenhuma credencial precisa existir no sandbox. No [modo isolado](../../README.md#modo-isolado) nem os commits chegam: só os arquivos, depois de `./sandbox apply`.
+
 ## O que pede confirmação
 
 A barreira de segurança é o container: o agente não alcança o host nem a rede local, só enxerga o projeto e o workspace tem snapshot. Confirmar cada comando recriaria a supervisão manual que o sandbox existe para dispensar. Por isso:

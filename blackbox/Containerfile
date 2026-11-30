@@ -12,10 +12,17 @@ USER root
 
 # The base image already contains Podman, fuse-overlayfs, Git and a "podman"
 # user (UID/GID 1000), with subordinate IDs suitable for nested rootless use.
+# The X11/GTK/NSS libraries are what a headless browser downloaded by the
+# agent (Playwright, Puppeteer) needs to start; tmux keeps a session alive
+# without a terminal ("sandbox ai --detach").
 RUN dnf -y install \
+      alsa-lib \
       alsa-utils \
+      at-spi2-atk \
+      atk \
       bash-completion \
       ca-certificates \
+      cups-libs \
       curl \
       dejavu-sans-fonts \
       dejavu-sans-mono-fonts \
@@ -33,17 +40,26 @@ RUN dnf -y install \
       iproute \
       jq \
       less \
+      libdrm \
+      libXcomposite \
+      libXdamage \
+      libXfixes \
+      libxkbcommon \
+      libXrandr \
       make \
       mesa-dri-drivers \
       mesa-libEGL \
       mesa-libGL \
+      mesa-libgbm \
       mesa-vulkan-drivers \
       nano \
       nftables \
       nodejs \
       npm \
+      nss \
       openssh-clients \
       openssl \
+      pango \
       pipewire \
       pipewire-pulseaudio \
       pipewire-utils \
@@ -56,6 +72,7 @@ RUN dnf -y install \
       ripgrep \
       rsync \
       tar \
+      tmux \
       unzip \
       util-linux \
       wayland-utils \
@@ -147,6 +164,10 @@ COPY --chmod=0644 config/sandbox.fish /etc/fish/conf.d/sandbox.fish
 # never reach them.
 COPY --chmod=0755 scripts/netfilter.sh /usr/local/libexec/sandbox/netfilter
 COPY --chmod=0755 scripts/snapshot.sh /usr/local/libexec/sandbox/snapshot
+# Isolated mode (the agent works on a copy of the project) and port
+# forwarding from the host; see the header of each script.
+COPY --chmod=0755 scripts/workcopy.py /usr/local/libexec/sandbox/workcopy
+COPY --chmod=0755 scripts/forward.py /usr/local/libexec/sandbox/forward
 
 # The whole HOME is a persistent volume. User-level installs (npm -g,
 # pip --user, cargo, rustup) land in it and survive container recreation;
@@ -166,13 +187,14 @@ ENV HOME=/home/podman \
     OPENCODE_DISABLE_CLAUDE_CODE=1
 
 RUN mkdir -p /workspace \
+        /run/sandbox-forward \
         /run/user/1000/containers \
         /run/user/1000/pulse \
         /home/podman/.config/opencode \
         /home/podman/.local/share/opencode \
         /home/podman/.local/share/containers \
         /home/podman/.cache/opencode \
-    && chown -R 1000:1000 /workspace /home/podman /run/user/1000 \
+    && chown -R 1000:1000 /workspace /home/podman /run/user/1000 /run/sandbox-forward \
     && chmod 0700 /run/user/1000
 
 WORKDIR /workspace

@@ -16,6 +16,9 @@
 #     indistinguível de um servidor na internet);
 #   - o resto do IPv4 (internet pública): liberado.
 # A rejeição responde na hora (ICMP admin-prohibited), sem esperar timeout.
+# Cada destino TCP/UDP rejeitado (endereço, protocolo e porta) fica anotado
+# com a contagem num set do próprio nftables, para o `sandbox status` dizer
+# o que o agente tentou alcançar. Nada é anotado sobre destinos liberados.
 #
 # Uso (dentro do container de rede):
 #   netfilter run [REDE...]      aplica as regras e mantém o container vivo
@@ -24,6 +27,7 @@
 #   netfilter healthy            0 se as regras estão carregadas
 #   netfilter contains ENDEREÇO  0 se o endereço IPv4 está entre os negados
 #   netfilter status             regras e contadores atuais
+#   netfilter summary [N]        contadores e os N destinos mais rejeitados (padrão 20)
 # Em qualquer lugar (não usa nft):
 #   netfilter render "DNS..." [REDE...]   imprime o ruleset
 #   netfilter self-test                   testa normalização e renderização
@@ -111,19 +115,30 @@ render() {
         printf '        elements = { %s }\n' "$(join_elements "${hosts[@]}")"
     fi
     printf '    }\n'
+    # Destinos rejeitados, com contador por elemento. Entradas sem uso expiram;
+    # com o set cheio as novas deixam de ser anotadas, mas continuam rejeitadas
+    # (a anotação é uma regra separada, sem veredito).
+    printf '    set rejected {\n'
+    printf '        type ipv4_addr . inet_proto . inet_service\n'
+    printf '        size 512\n'
+    printf '        flags dynamic,timeout\n'
+    printf '        counter\n'
+    printf '        timeout 12h\n'
+    printf '    }\n'
     printf '    chain output {\n'
     printf '        type filter hook output priority filter; policy drop;\n'
     printf '        oifname "lo" accept\n'
-    # Respostas a conexões que entraram por uma porta publicada (perfil ports).
-    printf '        ct state established,related accept\n'
     printf '        meta nfproto ipv6 counter reject with icmpx admin-prohibited\n'
     # Antes das rejeições: o resolvedor costuma ser um endereço local.
     if [[ "${#dns[@]}" -gt 0 ]]; then
         printf '        ip daddr { %s } meta l4proto { tcp, udp } th dport 53 accept\n' \
             "$(join_elements "${dns[@]}")"
     fi
-    printf '        ip daddr @host4 counter reject with icmpx admin-prohibited\n'
-    printf '        ip daddr @local4 counter reject with icmpx admin-prohibited\n'
+    local set
+    for set in host4 local4; do
+        printf '        ip daddr @%s meta l4proto { tcp, udp } update @rejected { ip daddr . meta l4proto . th dport }\n' "${set}"
+        printf '        ip daddr @%s counter reject with icmpx admin-prohibited\n' "${set}"
+    done
     printf '        meta nfproto ipv4 accept\n'
     printf '    }\n'
     printf '}\n'
@@ -146,6 +161,24 @@ healthy() {
     local rules
     rules="$(nft list chain inet sandbox output 2>/dev/null)" || return 1
     [[ "${rules}" == *"policy drop"* ]]
+}
+
+# summary: uma linha por contador ("ipv6 N", "host N", "local N") e uma por
+# destino rejeitado ("rejected PACOTES ENDEREÇO PROTOCOLO PORTA"), do mais
+# tentado ao menos tentado.
+summary() {
+    local chain max="${1:-20}"
+    [[ "${max}" =~ ^[0-9]+$ ]] || max=20
+    chain="$(nft list chain inet sandbox output 2>/dev/null)" || return 1
+    awk '
+        function packets(   i) { for (i = 1; i < NF; i++) if ($i == "packets") return $(i + 1); return 0 }
+        / counter packets / && /nfproto ipv6/ { print "ipv6", packets() }
+        / counter packets / && /@host4/       { print "host", packets() }
+        / counter packets / && /@local4/      { print "local", packets() }
+    ' <<<"${chain}"
+    nft list set inet sandbox rejected 2>/dev/null | tr ',{}' '\n\n\n' \
+        | sed -nE 's/^[^0-9]*(([0-9]{1,3}\.){3}[0-9]{1,3}) \. ([a-z0-9]+) \. ([0-9]+) .*packets ([0-9]+) .*/rejected \5 \1 \3 \4/p' \
+        | sort -k2,2nr | sed -n "1,${max}p"
 }
 
 # Evita recarregar (e zerar os contadores) quando as redes do host são as
@@ -181,6 +214,9 @@ self_test() {
     local needle
     for needle in 'policy drop' 'oifname "lo" accept' \
         'meta nfproto ipv6 counter reject' \
+        'type ipv4_addr . inet_proto . inet_service' \
+        'ip daddr @host4 meta l4proto { tcp, udp } update @rejected { ip daddr . meta l4proto . th dport }' \
+        'ip daddr @local4 meta l4proto { tcp, udp } update @rejected { ip daddr . meta l4proto . th dport }' \
         'ip daddr { 169.254.1.1, 10.255.255.254 } meta l4proto { tcp, udp } th dport 53 accept' \
         'elements = { 203.0.113.0/24, 172.20.32.0/20 }' \
         'ip daddr @host4 counter reject' 'ip daddr @local4 counter reject' \
@@ -190,10 +226,20 @@ self_test() {
             failures=$((failures + 1))
         }
     done
-    # A liberação do DNS vem antes das rejeições; o aceite geral é a última regra.
+    # A liberação do DNS vem antes das rejeições; cada anotação vem antes da
+    # rejeição correspondente; o aceite geral é a última regra.
     local order
-    order="$(grep -nE 'dport 53 accept|@host4|@local4|nfproto ipv4 accept' <<<"${out}" | cut -d: -f2- | awk '{print $NF == "accept" ? ($0 ~ /dport 53/ ? "dns" : "accept") : ($0 ~ /host4/ ? "host" : "local")}' | xargs)"
-    expect 'ordem das regras' 'dns host local accept' "${order}"
+    order="$(grep -E '^        ' <<<"${out}" | awk '
+        /dport 53 accept/        { print "dns"; next }
+        /@host4 .*update/        { print "nota-host"; next }
+        /@host4 counter reject/  { print "host"; next }
+        /@local4 .*update/       { print "nota-local"; next }
+        /@local4 counter reject/ { print "local"; next }
+        /nfproto ipv4 accept/    { print "accept"; next }' | xargs)"
+    expect 'ordem das regras' 'dns nota-host host nota-local local accept' "${order}"
+    # Só três aceites (loopback, DNS, IPv4 público): nenhuma regra libera
+    # conexões já estabelecidas, porque o sandbox não publica portas.
+    expect 'número de aceites' 3 "$(grep -c ' accept$' <<<"${out}")"
     # Sem resolvedor e sem redes do host o ruleset continua válido e fechado.
     out="$(render '')"
     if grep -q 'dport 53' <<<"${out}" || ! grep -q 'policy drop' <<<"${out}"; then
@@ -227,6 +273,7 @@ case "${command_name}" in
             || nft get element inet sandbox local4 "{ $1 }" >/dev/null 2>&1
         ;;
     status) nft list table inet sandbox ;;
+    summary) summary "${1:-}" ;;
     render)
         [[ "$#" -ge 1 ]] || die 'uso: netfilter render "DNS..." [REDE...]'
         render "$@"

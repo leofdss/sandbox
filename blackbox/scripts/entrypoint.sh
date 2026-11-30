@@ -24,6 +24,19 @@ mkdir -p \
     "${XDG_RUNTIME_DIR}/pulse"
 chmod 0700 "${XDG_RUNTIME_DIR}" "${XDG_RUNTIME_DIR}/pulse"
 
+# Lets "sandbox forward" reach servers of this sandbox without recreating it.
+# It only connects to this sandbox's own loopback (see scripts/forward.py).
+# Restarted when it dies: a "pkill python" meant for a dev server would take
+# it down too.
+if [[ -d /run/sandbox-forward && -w /run/sandbox-forward ]]; then
+    (
+        while :; do
+            /usr/local/libexec/sandbox/forward serve || true
+            sleep 2
+        done
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
 if [[ "$#" -eq 0 ]]; then
     set -- fish --login
 fi

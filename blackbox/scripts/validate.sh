@@ -23,6 +23,10 @@
 # H-05, I-20 a I-22, I-24, I-30 a I-35. O que eles garantiam é coberto hoje
 # por S-09 a S-14, H-07, I-40, I-41 e I-50 a I-59.
 #
+# As checagens estáticas S-02, S-09, S-12, S-14 e S-18 a S-20 olham para os
+# argumentos reais de cada container, em todos os perfis (`sandbox config
+# --argv`), e não para o texto do script.
+#
 # Saída: uma linha PASS/FAIL/SKIP por checagem; código 1 se alguma falhar.
 set -uo pipefail
 
@@ -66,8 +70,93 @@ section() { printf '\n== %s ==\n' "$1"; }
 # consultadas por here-string: com pipefail, um `grep -q` que sai no primeiro
 # acerto mataria o comando anterior do pipe e a checagem falharia à toa.
 SANDBOX_CODE="$(sed -e 's/[[:space:]]#.*$//' -e '/^[[:space:]]*#/d' "${SANDBOX}")"
-# Itens de um array Bash "nome=( ... )" do script sandbox, um por linha.
-array_block() { awk -v start="    $1=(" '$0 == start {p=1; next} p && /^    \)$/ {exit} p' <<<"${SANDBOX_CODE}"; }
+
+# Os argumentos reais com que o `sandbox` cria cada container, pedidos ao
+# próprio script em modo offline (SANDBOX_OFFLINE=1 não fala com o Podman, então
+# vale em CI). As checagens estáticas olham para eles, um perfil de cada vez:
+# mudar a indentação ou o nome de uma variável não as engana nem as quebra. O
+# texto do script continua sendo conferido onde importa que NADA MAIS exista:
+# um único --cap-add, os modos de rede, um único --publish e os únicos
+# `podman run` (S-02, S-09, S-18 e S-23).
+ARGV_DIR="$(realpath -- "$(mktemp -d)")"
+trap 'rm -rf -- "${ARGV_DIR}"' EXIT
+mkdir -p "${ARGV_DIR}/ws/project" "${ARGV_DIR}/run" "${ARGV_DIR}/config"
+PROFILES=()
+# dump NOME [VAR=VALOR...] [-- opções do config...]: grava NOME.argv e inclui
+# NOME em PROFILES.
+dump() {
+    local name="$1" vars=()
+    shift
+    while [[ "$#" -gt 0 && "$1" != -- ]]; do
+        vars+=("$1")
+        shift
+    done
+    [[ "$#" == 0 ]] || shift
+    if env -u DISPLAY -u XAUTHORITY -u PULSE_SERVER -u PIPEWIRE_SOCKET -u WORKSPACE_DIR -u SANDBOX_NAME \
+            SANDBOX_OFFLINE=1 XDG_CONFIG_HOME="${ARGV_DIR}/config" XDG_RUNTIME_DIR="${ARGV_DIR}/run" \
+            WAYLAND_DISPLAY=wayland-0 DRI_DEVICE=/dev/null "${vars[@]}" \
+            "${SANDBOX}" -w "${ARGV_DIR}/ws/project" config --argv "$@" \
+            >"${ARGV_DIR}/${name}.argv" 2>"${ARGV_DIR}/${name}.err"; then
+        PROFILES+=("${name}")
+    fi
+}
+# args_of PERFIL SEÇÃO: os argumentos de um container, um por linha. Seções:
+# net, net-command, agent, helper (snapshots e cópia isolada) e forward. A
+# grafia "--opção=valor" vira duas linhas, para que as duas formas de escrever
+# uma opção sejam vistas pelas mesmas checagens.
+args_of() {
+    awk -v want="[$2]" '$0 == want {p = 1; next} /^\[[a-z-]+\]$/ {p = 0} p' "${ARGV_DIR}/$1.argv" \
+        | sed -E 's/^(--[a-z][a-z-]*)=(.*)$/\1\n\2/'
+}
+has_line() { grep -qxF -- "$3" <<<"$(args_of "$1" "$2")"; }
+# has_pair PERFIL SEÇÃO OPÇÃO VALOR: "OPÇÃO" seguida de "VALOR".
+has_pair() {
+    awk -v o="$3" -v v="$4" 'prev == o && $0 == v {found = 1} {prev = $0} END {exit !found}' <<<"$(args_of "$1" "$2")"
+}
+# values_of PERFIL SEÇÃO OPÇÃO: todos os valores dados a uma opção.
+values_of() {
+    awk -v o="$3" 'prev == o {print} {prev = $0}' <<<"$(args_of "$1" "$2")"
+}
+# Opções que montam algo, expõem um dispositivo ou publicam uma porta, em
+# qualquer grafia (--volume, -v, -vX, --volumes-from, --publish-all, -P...).
+EXPOSES='^(--volume|--volumes-from|--mount|--device|--tmpfs|--publish|--expose|-v|-p|-P)'
+exposes_of() { args_of "$1" "$2" | grep -E -- "${EXPOSES}"; }
+
+dump headless
+instance="$(args_of headless instance 2>/dev/null || true)"
+if [[ -n "${instance}" ]]; then
+    # O modo isolado é uma anotação no host, por projeto.
+    mkdir -p "${ARGV_DIR}/config/sandbox-ai/${instance}"
+    : >"${ARGV_DIR}/config/sandbox-ai/${instance}/isolated"
+    dump isolated
+    rm -f -- "${ARGV_DIR}/config/sandbox-ai/${instance}/isolated"
+fi
+# Perfis de GUI: sockets de mentira no lugar do Wayland, do PipeWire e do
+# PulseAudio, e um arquivo no lugar do cookie do X11. GUI_EXPECTED são os
+# perfis que precisam ter sido gerados neste host (S-22).
+GUI_EXPECTED=()
+gui_sockets=0
+if command -v python3 >/dev/null && python3 -c '
+import socket, sys
+for path in sys.argv[1:]:
+    socket.socket(socket.AF_UNIX).bind(path)
+' "${ARGV_DIR}/run/wayland-0" "${ARGV_DIR}/run/pipewire-0" "${ARGV_DIR}/run/pulse-native" 2>/dev/null; then
+    gui_sockets=1
+    GUI_EXPECTED=(gui gui-gpu gui-pulse)
+    dump gui -- --gui
+    dump gui-gpu -- --gui --gpu
+    # Sem o socket do PipeWire, o áudio vai pelo do PulseAudio.
+    dump gui-pulse PIPEWIRE_SOCKET="${ARGV_DIR}/run/absent" PULSE_SERVER="unix:${ARGV_DIR}/run/pulse-native" -- --gui
+    if [[ -d /tmp/.X11-unix || -d /mnt/wslg/.X11-unix ]]; then
+        : >"${ARGV_DIR}/run/xauth"
+        GUI_EXPECTED+=(gui-x11)
+        dump gui-x11 DISPLAY=:0 XAUTHORITY="${ARGV_DIR}/run/xauth" -- --gui
+    fi
+    if [[ -e /dev/dxg && -d /usr/lib/wsl ]]; then
+        GUI_EXPECTED+=(gui-wslg-gpu)
+        dump gui-wslg-gpu -- --gui --wslg-gpu
+    fi
+fi
 
 inspect() { podman inspect --format "$2" "$1" 2>/dev/null; }
 in_dev() { podman exec "${NAME}" bash -c "$1"; }
@@ -97,11 +186,31 @@ s01() {
 }
 check S-01 'scripts Bash sem erro de sintaxe' s01
 
-# S-02: as opções abaixo anulam o isolamento inteiro; nenhum perfil as usa.
-# A única capability adicionada é NET_ADMIN, e só no container de rede, que
-# não monta nada do host (exceção documentada em docs/SECURITY.md).
+# S-21 e S-22: sem os argumentos de um perfil, as checagens abaixo não
+# olhariam para ele e passariam por não ter o que conferir. O headless e o
+# modo isolado são sempre gerados; os de GUI (os que mais montam coisas do
+# host) precisam do python3 para criar os sockets de teste.
+s21() {
+    local need
+    for need in "$@"; do
+        [[ " ${PROFILES[*]} " == *" ${need} "* ]] \
+            || { echo "perfil ${need} não pôde ser gerado:"; sed -n '1,5p' "${ARGV_DIR}/${need}.err" 2>/dev/null; return 1; }
+    done
+}
+check S-21 'argumentos dos containers gerados para os perfis headless e isolado' s21 headless isolated
+if [[ "${gui_sockets}" == 1 ]]; then
+    check S-22 "argumentos gerados para os perfis de GUI: ${GUI_EXPECTED[*]}" s21 "${GUI_EXPECTED[@]}"
+else
+    skip S-22 'argumentos dos perfis de GUI (python3 indisponível para criar os sockets de teste)'
+fi
+
+# S-02: as opções abaixo anulam o isolamento inteiro; nenhum container de
+# nenhum perfil as usa, e o script não as menciona. A única capability
+# adicionada é NET_ADMIN, e só no container de rede, que não monta nada do
+# host (exceção documentada em docs/SECURITY.md): o script inteiro tem um
+# único --cap-add.
 s02() {
-    local hits
+    local hits prof section name
     hits="$(grep -nEi \
         -e '--privileged' \
         -e '--(network|net|pid|ipc|uts|userns|cgroupns)[= ]"?host' \
@@ -109,27 +218,55 @@ s02() {
         -e '(seccomp|apparmor)[=:]unconfined' \
         -e 'docker\.sock|podman\.sock|SSH_AUTH_SOCK|/\.ssh' <<<"${SANDBOX_CODE}")"
     [[ -z "${hits}" ]] || { printf '%s\n' "${hits}"; return 1; }
-    hits="$(grep -E -- '--cap-add' <<<"${SANDBOX_CODE}" | xargs)"
-    [[ "${hits}" == "--cap-add NET_ADMIN" ]] || { echo "cap-add inesperado: ${hits:-<nenhum>}"; return 1; }
-    ! array_block dev_args | grep -E -- '--cap-add|NET_ADMIN' \
-        || { echo 'o agente não pode receber capabilities'; return 1; }
+    hits="$(grep -oE -- '--cap-add[= ][^ ]*' <<<"${SANDBOX_CODE}" | xargs)"
+    [[ "${hits}" == "--cap-add NET_ADMIN" ]] || { echo "cap-add inesperado no script: ${hits:-<nenhum>}"; return 1; }
+    for prof in "${PROFILES[@]}"; do
+        for section in net agent helper forward; do
+            hits="$(args_of "${prof}" "${section}" | grep -nEi \
+                -e '^--privileged' \
+                -e 'SYS_ADMIN|SYS_MODULE|SYS_PTRACE' \
+                -e '(seccomp|apparmor)[=:]unconfined' \
+                -e 'docker\.sock|podman\.sock|ssh-agent|/\.ssh|/\.gnupg')"
+            [[ -z "${hits}" ]] || { printf '%s/%s: %s\n' "${prof}" "${section}" "${hits}"; return 1; }
+            for name in network net pid ipc uts userns cgroupns; do
+                ! has_pair "${prof}" "${section}" "--${name}" host \
+                    || { echo "${prof}/${section}: --${name} host"; return 1; }
+            done
+        done
+        hits="$(values_of "${prof}" net --cap-add | xargs)"
+        [[ "${hits}" == NET_ADMIN ]] || { echo "${prof}: cap-add do container de rede: ${hits:-<nenhum>}"; return 1; }
+        for section in agent helper forward; do
+            ! args_of "${prof}" "${section}" | grep -E -- '^--cap-add|NET_ADMIN' \
+                || { echo "${prof}/${section}: não pode receber capabilities"; return 1; }
+        done
+    done
 }
-check S-02 'sandbox sem privileged, namespaces do host, unconfined, sockets do host ou cap-add além de NET_ADMIN' s02
+check S-02 'nenhum container com privileged, namespaces do host, unconfined, sockets do host ou cap-add além de NET_ADMIN na rede' s02
 
 # S-09: o agente não tem rede própria: só existe o namespace do container de
-# rede, onde o firewall já está carregado. Os únicos modos de rede usados são
-# pasta (container de rede), container:<rede> (agente) e none (snapshots).
+# rede, onde o firewall já está carregado. Os únicos modos de rede do script
+# são pasta só com IPv4 (container de rede), container:<rede> (agente), none
+# (auxiliares de cópia) e pasta (encaminhador de portas, S-18). Ninguém no
+# namespace do agente publica portas.
 s09() {
-    local modes
-    modes="$(grep -oE -- '--network [^ ]+' <<<"${SANDBOX_CODE}" | LC_ALL=C sort -u | paste -sd ' ' -)"
-    [[ "${modes}" == '--network "container:${NET_NAME}" --network none --network pasta:--ipv4-only' ]] \
-        || { echo "modos de rede: ${modes}"; return 1; }
-    array_block dev_args | grep -qxF -- '        --network "container:${NET_NAME}"' \
-        || { echo 'dev_args sem --network container:<rede>'; return 1; }
-    ! array_block dev_args | grep -E -- '--publish|-p ' \
-        || { echo 'o agente não publica portas; quem publica é o container de rede'; return 1; }
+    local prof net_name modes
+    modes="$(grep -oE -- '--network[= ][^ ]+' <<<"${SANDBOX_CODE}" | LC_ALL=C sort -u | paste -sd ' ' -)"
+    [[ "${modes}" == '--network "container:${NET_NAME}" --network none --network pasta --network pasta:--ipv4-only' ]] \
+        || { echo "modos de rede no script: ${modes}"; return 1; }
+    for prof in "${PROFILES[@]}"; do
+        net_name="$(values_of "${prof}" net --name)"
+        [[ -n "${net_name}" ]] || { echo "${prof}: container de rede sem nome"; return 1; }
+        [[ "$(values_of "${prof}" agent --network | xargs)" == "container:${net_name}" ]] \
+            || { echo "${prof}: rede do agente: $(values_of "${prof}" agent --network | xargs)"; return 1; }
+        [[ "$(values_of "${prof}" net --network | xargs)" == pasta:--ipv4-only ]] \
+            || { echo "${prof}: rede do container de rede: $(values_of "${prof}" net --network | xargs)"; return 1; }
+        [[ "$(values_of "${prof}" helper --network | xargs)" == none ]] \
+            || { echo "${prof}: os auxiliares de cópia devem rodar com --network none"; return 1; }
+        ! { args_of "${prof}" agent; args_of "${prof}" net; args_of "${prof}" helper; } | grep -E -- '^(--publish|--expose|-p|-P)' \
+            || { echo "${prof}: só o encaminhador publica portas"; return 1; }
+    done
 }
-check S-09 'agente sem rede própria: entra no namespace do container de rede' s09
+check S-09 'agente sem rede própria: entra no namespace do container de rede; cópias sem rede' s09
 
 # S-10: a política de saída: internet pública sim, rede local nunca. O
 # autoteste cobre as faixas negadas, a normalização das redes do host e a
@@ -152,37 +289,190 @@ fi
 # S-12: o container de rede tem NET_ADMIN; por isso não monta nada, tem a
 # raiz somente leitura, não ganha privilégios e descarta as outras capabilities.
 s12() {
-    local block need
-    block="$(array_block net_args)"
-    [[ -n "${block}" ]] || { echo 'net_args não encontrado no script sandbox'; return 1; }
-    for need in '--read-only' '--image-volume ignore' '--security-opt no-new-privileges' \
-                '--cap-drop ALL' '--pids-limit 64' '--network pasta:--ipv4-only'; do
-        grep -qxF -- "        ${need}" <<<"${block}" || { echo "net_args sem ${need}"; return 1; }
+    local prof
+    for prof in "${PROFILES[@]}"; do
+        has_line "${prof}" net --read-only || { echo "${prof}: sem --read-only"; return 1; }
+        has_pair "${prof}" net --image-volume ignore || { echo "${prof}: sem --image-volume ignore"; return 1; }
+        has_pair "${prof}" net --security-opt no-new-privileges || { echo "${prof}: sem no-new-privileges"; return 1; }
+        has_pair "${prof}" net --cap-drop ALL || { echo "${prof}: sem --cap-drop ALL"; return 1; }
+        has_pair "${prof}" net --pids-limit 64 || { echo "${prof}: sem --pids-limit 64"; return 1; }
+        ! exposes_of "${prof}" net \
+            || { echo "${prof}: o container de rede não monta nada nem publica portas"; return 1; }
     done
-    ! grep -E -- '--volume|--mount|--device|--tmpfs|--publish' <<<"${block}" \
-        || { echo 'o container de rede não monta nada nem publica portas por padrão'; return 1; }
 }
-check S-12 'container de rede: somente leitura, sem mounts, sem novos privilégios' s12
+check S-12 'container de rede: somente leitura, sem mounts, sem portas, sem novos privilégios' s12
 
 # S-13: as redes IPv4 do host chegam ao firewall na criação e a cada comando,
-# para serem negadas mesmo quando são públicas (um servidor, por exemplo).
+# para serem negadas mesmo quando são públicas (um servidor, por exemplo). O
+# comando conferido aqui (net_command) é o mesmo array que o `podman run` do
+# container de rede usa (S-23).
 s13() {
-    grep -qF -- '"${IMAGE}" run ${nets}' <<<"${SANDBOX_CODE}" \
-        || { echo 'o container de rede não recebe as redes do host na criação'; return 1; }
+    local expected got
+    expected="$(ip -o -4 addr show scope global | awk '{print $4}' | sort -u | xargs echo run)"
+    got="$(args_of headless net-command | xargs)"
+    [[ "${got}" == "${expected}" ]] || { echo "comando do container de rede: '${got}', esperado '${expected}'"; return 1; }
     grep -qF -- 'netfilter" sync ${nets}' <<<"${SANDBOX_CODE}" \
         || { echo 'o firewall não é atualizado quando o host muda de rede'; return 1; }
 }
 check S-13 'firewall recebe as redes do host na criação e quando elas mudam' s13
 
 # S-14: os snapshots do workspace são a rede de segurança contra o próprio
-# agente; o volume deles só entra no container auxiliar sem rede.
+# agente; o volume deles só entra nos auxiliares de cópia, sem rede e com a
+# raiz somente leitura.
 s14() {
-    ! { array_block dev_args; array_block net_args; } | grep -E 'SNAPSHOT_VOLUME|sandbox_snapshots' \
-        || { echo 'o volume de snapshots não pode ser montado no agente'; return 1; }
-    grep -qF -- 'podman run --rm --network none --read-only' <<<"${SANDBOX_CODE}" \
-        || { echo 'o container de snapshots deve rodar sem rede e somente leitura'; return 1; }
+    local prof
+    for prof in "${PROFILES[@]}"; do
+        ! { args_of "${prof}" agent; args_of "${prof}" net; args_of "${prof}" forward; } | grep -F sandbox_snapshots \
+            || { echo "${prof}: o volume de snapshots só pode ser montado nos auxiliares de cópia"; return 1; }
+        has_line "${prof}" helper --read-only || { echo "${prof}: auxiliar de cópia sem --read-only"; return 1; }
+        has_line "${prof}" helper --rm || { echo "${prof}: auxiliar de cópia sem --rm"; return 1; }
+        # Os mounts de cada operação entram na chamada (S-23), não aqui.
+        ! exposes_of "${prof}" helper || { echo "${prof}: auxiliar de cópia com mounts ou portas fixos"; return 1; }
+    done
 }
 check S-14 'volume de snapshots fora do alcance do agente' s14
+
+# S-15 e S-16: a rede de segurança precisa funcionar no dia do acidente. Os
+# autotestes fazem a ida e volta completa em pastas temporárias: criar,
+# estragar, comparar, restaurar (inteiro e por caminho), reter; e, no modo
+# isolado, aplicar sem sobrescrever o que mudou no projeto.
+self_test() {  # ID "descrição" comando...
+    local id="$1" desc="$2" out status=0
+    shift 2
+    out="$("$@" 2>&1)" || status=$?
+    case "${status}" in
+        0) pass "${id}" "${desc}" ;;
+        3) skip "${id}" "${desc} (rsync indisponível neste host)" ;;
+        *) fail "${id}" "${desc}" "${out}" ;;
+    esac
+}
+self_test S-15 'snapshots: autoteste de ida e volta' bash "${ROOT_DIR}/scripts/snapshot.sh" self-test
+if command -v python3 >/dev/null; then
+    self_test S-16 'modo isolado: autoteste de ida e volta' python3 -B "${ROOT_DIR}/scripts/workcopy.py" self-test
+    # S-17: erro de sintaxe nos scripts Python quebra o modo isolado e o
+    # encaminhamento de portas dentro da imagem.
+    check S-17 'scripts Python sem erro de sintaxe' \
+        python3 -B -c 'import ast, sys; [ast.parse(open(f, encoding="utf-8").read(), f) for f in sys.argv[1:]]' \
+        "${ROOT_DIR}"/scripts/*.py
+else
+    skip S-16 'modo isolado: autoteste de ida e volta (python3 indisponível)'
+    skip S-17 'scripts Python sem erro de sintaxe (python3 indisponível)'
+fi
+
+# S-18: o container de encaminhamento de portas é o único que publica portas
+# e, por isso, o único fora do firewall. Ele não recebe capabilities, tem a
+# raiz somente leitura, usa a rede pasta (nunca a do host nem a de outro
+# container, qualquer que seja o padrão do containers.conf), monta apenas o
+# volume do socket e publica só em loopback. O script inteiro tem um único
+# --publish, com o prefixo 127.0.0.1 fixo.
+s18() {
+    local prof exposed hits
+    hits="$(grep -E -- '--publish|--expose' <<<"${SANDBOX_CODE}" | xargs -0)"
+    [[ "$(grep -cE -- '--publish|--expose' <<<"${SANDBOX_CODE}")" == 1 && "${hits}" == *'--publish "127.0.0.1:${'* ]] \
+        || { echo "esperado um único --publish, em 127.0.0.1: ${hits}"; return 1; }
+    for prof in "${PROFILES[@]}"; do
+        has_pair "${prof}" forward --cap-drop ALL || { echo "${prof}: sem --cap-drop ALL"; return 1; }
+        has_line "${prof}" forward --read-only || { echo "${prof}: sem --read-only"; return 1; }
+        has_pair "${prof}" forward --security-opt no-new-privileges || { echo "${prof}: sem no-new-privileges"; return 1; }
+        has_pair "${prof}" forward --user 1000:1000 || { echo "${prof}: não roda como 1000:1000"; return 1; }
+        [[ "$(values_of "${prof}" forward --network | xargs)" == pasta ]] \
+            || { echo "${prof}: rede do encaminhador: $(values_of "${prof}" forward --network | xargs)"; return 1; }
+        # Tudo o que ele monta ou publica: o volume do socket e a porta de teste.
+        exposed="$(exposes_of "${prof}" forward | xargs)"
+        [[ "${exposed}" == "--volume --publish" || "${exposed}" == "--publish --volume" ]] \
+            || { echo "${prof}: o encaminhador monta ou publica além do previsto: ${exposed}"; return 1; }
+        [[ "$(values_of "${prof}" forward --volume)" == "sandbox_forward_${instance}:/run/sandbox-forward" ]] \
+            || { echo "${prof}: volume do encaminhador: $(values_of "${prof}" forward --volume)"; return 1; }
+        [[ "$(values_of "${prof}" forward --publish)" == 127.0.0.1:8080:8080 ]] \
+            || { echo "${prof}: porta publicada fora de 127.0.0.1: $(values_of "${prof}" forward --publish)"; return 1; }
+    done
+}
+check S-18 'encaminhador de portas: sem capabilities, somente leitura, rede pasta, só o volume do socket, só loopback' s18
+
+# S-19: o que do host entra no container do agente, perfil a perfil, numa
+# lista fechada. No modo isolado o projeto não é montado: /workspace é a
+# cópia, por uma subpasta do volume (a linha de base fica fora dela). Nos
+# outros perfis, o projeto é o único caminho do host montado com escrita; os
+# de GUI acrescentam sockets e arquivos um a um, nunca a pasta inteira.
+s19() {
+    local prof project="${ARGV_DIR}/ws/project" run="${ARGV_DIR}/run" option value
+    [[ " ${PROFILES[*]} " == *" isolated "* ]] || { echo 'perfil isolado não gerado'; return 1; }
+    for prof in "${PROFILES[@]}"; do
+        if [[ "${prof}" == isolated ]]; then
+            [[ "$(values_of isolated agent --mount)" == "type=volume,src=sandbox_work_${instance},dst=/workspace,subpath=tree" ]] \
+                || { echo "mount da cópia: $(values_of isolated agent --mount)"; return 1; }
+            ! args_of isolated agent | grep -F -- "${project}" | grep -vE '^ai\.sandbox\.workspace=' \
+                || { echo 'o projeto aparece nos argumentos do agente em modo isolado'; return 1; }
+        else
+            has_pair "${prof}" agent --volume "${project}:/workspace:Z" || { echo "${prof}: projeto não montado em /workspace"; return 1; }
+        fi
+        ! args_of "${prof}" agent | grep -E -- '^(--volumes-from|--publish|--expose|-v|-p|-P)' \
+            || { echo "${prof}: opção de mount ou de porta não prevista no agente"; return 1; }
+        while IFS=$'\t' read -r option value; do
+            case "${prof}:${option} ${value}" in
+                isolated:"--mount type=volume,src=sandbox_work_${instance},dst=/workspace,subpath=tree") ;;
+                isolated:"--volume ${project}:"*) echo "isolated: projeto montado: ${value}"; return 1 ;;
+                *:"--volume ${project}:/workspace:Z") ;;
+                *:"--volume sandbox_home:/home/podman") ;;
+                *:"--volume sandbox_opencode-config:/home/podman/.config/opencode") ;;
+                *:"--volume sandbox_opencode-data:/home/podman/.local/share/opencode") ;;
+                *:"--volume sandbox_opencode-cache:/home/podman/.cache/opencode") ;;
+                *:"--volume sandbox_podman-storage_${instance}:/home/podman/.local/share/containers") ;;
+                *:"--volume sandbox_forward_${instance}:/run/sandbox-forward") ;;
+                *:"--tmpfs /var/lib/containers:"*|*:"--tmpfs /var/tmp:"*) ;;
+                *:"--device /dev/fuse:/dev/fuse:rwm") ;;
+                # GUI: o socket do Wayland e, conforme o perfil, áudio, X11 e GPU.
+                gui*:"--volume ${run}/wayland-0:/run/user/1000/wayland-0") ;;
+                gui*:"--volume ${run}/pipewire-0:/run/user/1000/pipewire-0") ;;
+                gui-pulse:"--volume ${run}/pulse-native:/run/user/1000/pulse/native") ;;
+                gui-x11:"--volume /tmp/.X11-unix:/tmp/.X11-unix:ro"|gui-x11:"--volume /mnt/wslg/.X11-unix:/tmp/.X11-unix:ro") ;;
+                gui-x11:"--volume ${run}/xauth:/run/user/1000/.Xauthority:ro") ;;
+                gui-gpu:"--device /dev/null:/dev/dri/renderD128:rwm") ;;
+                gui-wslg-gpu:"--device /dev/dxg:/dev/dxg:rwm"|gui-wslg-gpu:"--volume /usr/lib/wsl:/usr/lib/wsl:ro") ;;
+                *) echo "${prof}: não previsto no agente: ${option} ${value}"; return 1 ;;
+            esac
+        done < <(awk 'prev ~ /^(--volume|--mount|--device|--tmpfs)$/ {print prev "\t" $0} {prev = $0}' <<<"$(args_of "${prof}" agent)")
+    done
+}
+check S-19 'agente: só o projeto (ou a cópia, no modo isolado), os volumes do sandbox e os sockets da GUI' s19
+
+# S-20: o limite de memória só protege o host se o swap não puder ser usado
+# além dele (--memory-swap igual a --memory). Vale para os três containers
+# que ficam rodando; os auxiliares de cópia são efêmeros e não têm limite.
+s20() {
+    local prof section memory swap
+    for prof in "${PROFILES[@]}"; do
+        for section in agent net forward; do
+            memory="$(values_of "${prof}" "${section}" --memory)"
+            swap="$(values_of "${prof}" "${section}" --memory-swap)"
+            [[ "${memory}" == "${swap}" ]] || { echo "${prof}/${section}: --memory '${memory}', --memory-swap '${swap}'"; return 1; }
+        done
+        [[ -n "$(values_of "${prof}" net --memory)" && -n "$(values_of "${prof}" forward --memory)" ]] \
+            || { echo "${prof}: containers auxiliares sem limite de memória"; return 1; }
+    done
+}
+check S-20 'limite de memória sem swap adicional no agente, na rede e no encaminhador' s20
+
+# S-23: as checagens acima conferem os argumentos que o `sandbox config
+# --argv` imprime; esta garante que eles são tudo o que existe. O script cria
+# containers em exatamente quatro lugares, cada um com um dos arrays
+# conferidos e nada mais na linha. Um quinto `podman run`, ou uma opção
+# acrescentada direto numa chamada, falha aqui.
+s23() {
+    local calls expected
+    calls="$(sed -e ':a' -e '/\\$/{N;s/\\\n[[:space:]]*/ /;ba' -e '}' <<<"${SANDBOX_CODE}" \
+        | grep -oE '(^|[[:space:]])podman run [-"].*' \
+        | sed -E 's/[[:space:]]*(>\/dev\/null|2>&1|; then|\|\| true)//g; s/[[:space:]]+/ /g; s/^ //; s/ $//' | LC_ALL=C sort)"
+    expected="$(LC_ALL=C sort <<'EOF'
+podman run "${HELPER_ARGS[@]}" --env "SNAPSHOT_WORKSPACE=${WORKSPACE_DIR:-}" "${mounts[@]}" --entrypoint "${LIBEXEC}/${script}" "${IMAGE}" "$@"
+podman run -d "${dev_args[@]}" --label "ai.sandbox.config-id=${id}" "${AGENT_IMAGE}"
+podman run -d "${forward_args[@]}" "${IMAGE}" "${forward_cmd[@]}"
+podman run -d "${net_args[@]}" --label "ai.sandbox.config-id=${id}" "${IMAGE}" "${net_command[@]}"
+EOF
+)"
+    [[ "${calls}" == "${expected}" ]] || { printf 'chamadas de podman run no script:\n%s\n' "${calls}"; return 1; }
+}
+check S-23 'o script só cria containers com os argumentos conferidos (quatro chamadas de podman run)' s23
 
 if [[ "${static_only}" == 1 ]]; then
     printf '\nresultado: %d passou, %d falhou, %d ignorado (modo --static)\n' "${passed}" "${failed}" "${skipped}"
@@ -192,13 +482,21 @@ fi
 
 NAME="${SANDBOX_DEV_CONTAINER:-}"
 NET_NAME="${SANDBOX_NET_CONTAINER:-}"
+FORWARD_NAME="${SANDBOX_FORWARD_CONTAINER:-}"
 IMAGE="${SANDBOX_IMAGE:-}"
+# Imagem do agente: a base, ou a derivada com os pacotes do projeto.
+AGENT_IMAGE="${SANDBOX_AGENT_IMAGE:-${IMAGE}}"
 STORAGE_VOLUME="${SANDBOX_STORAGE_VOLUME:-}"
-if [[ -z "${NAME}" || -z "${NET_NAME}" || -z "${IMAGE}" || -z "${STORAGE_VOLUME}" ]]; then
+FORWARD_VOLUME="${SANDBOX_FORWARD_VOLUME:-}"
+# Só no modo isolado: o volume com a cópia do projeto.
+WORK_VOLUME="${SANDBOX_WORK_VOLUME:-}"
+if [[ -z "${NAME}" || -z "${NET_NAME}" || -z "${FORWARD_NAME}" || -z "${IMAGE}" \
+      || -z "${STORAGE_VOLUME}" || -z "${FORWARD_VOLUME}" ]]; then
     printf '\nA validação em execução precisa saber qual sandbox avaliar: use ./sandbox validate.\n' >&2
     exit 2
 fi
-# Volumes nomeados permitidos no container do agente.
+# Volumes nomeados permitidos no HOME do agente. O do socket de portas e o da
+# cópia isolada só valem no destino de cada um (I-11).
 DEV_VOLUMES="sandbox_home sandbox_opencode-config sandbox_opencode-data sandbox_opencode-cache ${STORAGE_VOLUME}"
 
 # ---------------------------------------------------------------------------
@@ -207,6 +505,7 @@ section 'Saúde'
 
 check H-01 "imagem ${IMAGE} existe" podman image exists "${IMAGE}"
 image_id="$(podman image inspect --format '{{.Id}}' "${IMAGE}" 2>/dev/null || true)"
+agent_image_id="$(podman image inspect --format '{{.Id}}' "${AGENT_IMAGE}" 2>/dev/null || true)"
 
 for c in "${NAME}" "${NET_NAME}"; do
     if ! podman container exists "${c}"; then
@@ -223,29 +522,55 @@ for c in "${NAME}" "${NET_NAME}"; do
     # H-03: executa o healthcheck agora em vez de esperar o intervalo.
     check H-03 "${c} healthcheck" podman healthcheck run "${c}"
     # H-04: container antigo após um build = política/código desatualizados.
-    if [[ "$(inspect "${c}" '{{.Image}}')" == "${image_id}" ]]; then
+    # O agente usa a imagem do projeto (a base, ou a base mais os pacotes dele).
+    expected_image="${image_id}"
+    [[ "${c}" != "${NAME}" ]] || expected_image="${agent_image_id}"
+    if [[ -n "${expected_image}" && "$(inspect "${c}" '{{.Image}}')" == "${expected_image}" ]]; then
         pass H-04 "${c} usa a imagem atual"
     else
         fail H-04 "${c} usa a imagem atual" 'rode ./sandbox up para recriar'
     fi
 done
 
+# O encaminhador de portas só existe depois de um `sandbox forward`. Ele
+# sobrevive à recriação do sandbox, então também precisa estar de pé e na
+# imagem atual: é o único container cuja rede não passa pelo firewall.
+forward_exists=0
+if podman container exists "${FORWARD_NAME}"; then
+    forward_exists=1
+    if [[ "$(inspect "${FORWARD_NAME}" '{{.State.Running}}')" == "true" ]]; then
+        pass H-02 "${FORWARD_NAME} em execução"
+    else
+        fail H-02 "${FORWARD_NAME} em execução" "estado: $(inspect "${FORWARD_NAME}" '{{.State.Status}}'); rode ./sandbox up"
+    fi
+    if [[ -n "${image_id}" && "$(inspect "${FORWARD_NAME}" '{{.Image}}')" == "${image_id}" ]]; then
+        pass H-04 "${FORWARD_NAME} usa a imagem atual"
+    else
+        fail H-04 "${FORWARD_NAME} usa a imagem atual" 'rode ./sandbox up para recriar'
+    fi
+fi
+
 if ! podman container exists "${NAME}" || ! podman container exists "${NET_NAME}"; then
     printf '\nresultado: %d passou, %d falhou — containers ausentes, isolamento não avaliado\n' "${passed}" "${failed}"
     exit 1
 fi
 
-# H-07: o firewall, os snapshots, os testes e as políticas do OpenCode em
-# execução são os do repositório (a imagem não ficou velha em relação aos
-# arquivos).
+# H-07: o firewall, os snapshots, a cópia isolada, o encaminhamento de portas,
+# os testes e as políticas do OpenCode em execução são os do repositório (a
+# imagem não ficou velha em relação aos arquivos).
 h07() {
     local container in_image in_repo
     while read -r container in_image in_repo; do
+        [[ -n "${container}" ]] || continue
         cmp -s <(podman exec "${container}" cat "${in_image}") "${ROOT_DIR}/${in_repo}" \
             || { echo "${in_image} da imagem difere de ${in_repo}; rode ./sandbox build"; return 1; }
     done <<LIST
+$([[ "${forward_exists}" != 1 ]] || printf '%s %s/forward scripts/forward.py' "${FORWARD_NAME}" "${LIBEXEC}")
 ${NET_NAME} ${LIBEXEC}/netfilter scripts/netfilter.sh
 ${NAME} ${LIBEXEC}/snapshot scripts/snapshot.sh
+${NAME} ${LIBEXEC}/workcopy scripts/workcopy.py
+${NAME} ${LIBEXEC}/forward scripts/forward.py
+${NAME} /usr/local/bin/sandbox-entrypoint scripts/entrypoint.sh
 ${NAME} /usr/local/bin/sandbox-verify scripts/verify.sh
 ${NAME} /etc/opencode/opencode.jsonc config/opencode/opencode.jsonc
 ${NAME} /etc/opencode/instructions/SANDBOX.md config/opencode/SANDBOX.md
@@ -261,6 +586,46 @@ if out="$(h06 2>&1)"; then
 else
     fail H-06 'sandbox-verify dentro do container' "$(tail -12 <<<"${out}")"
 fi
+
+# H-08: os snapshots e a cópia isolada funcionam com o rsync e o Python da
+# imagem, que são os usados de verdade: os autotestes fazem a ida e volta
+# completa (criar, estragar, restaurar, aplicar) no mesmo tipo de container
+# sem rede em que essas operações rodam.
+h08() {
+    local script
+    for script in snapshot workcopy; do
+        podman run --rm --network none --read-only --image-volume ignore --user 0:0 \
+            --security-opt no-new-privileges --entrypoint "${LIBEXEC}/${script}" "${IMAGE}" self-test \
+            || { echo "autoteste de ${script} falhou"; return 1; }
+    done
+}
+if out="$(h08 2>&1)"; then
+    pass H-08 'snapshots e cópia isolada: ida e volta dentro da imagem'
+else
+    fail H-08 'snapshots e cópia isolada: ida e volta dentro da imagem' "$(tail -12 <<<"${out}")"
+fi
+
+# H-09: quando o agente tenta um destino local, o `status` precisa dizer qual
+# foi; sem isso, "a rede não funciona" vira um mistério. Uma tentativa para
+# um endereço reservado tem de aparecer no registro do firewall.
+h09() {
+    local target=10.255.254.253 port=9 log
+    podman exec "${NAME}" python3 -c '
+import socket, sys
+probe = socket.socket()
+probe.settimeout(3)
+try:
+    probe.connect((sys.argv[1], int(sys.argv[2])))
+except OSError:
+    pass
+' "${target}" "${port}"
+    # Todos os destinos guardados, não só os mais frequentes que o status mostra.
+    log="$(podman exec "${NET_NAME}" "${LIBEXEC}/netfilter" summary 512)" \
+        || { echo "'netfilter summary' falhou"; return 1; }
+    grep -qE "^rejected [1-9][0-9]* ${target//./\\.} tcp ${port}\$" <<<"${log}" \
+        || { echo "a tentativa para ${target}:${port} não apareceu em 'netfilter summary'"; return 1; }
+}
+check H-09 'firewall registra os destinos rejeitados (mostrados no status)' h09
 
 # ---------------------------------------------------------------------------
 section 'Isolamento: privilégios do agente'
@@ -307,8 +672,8 @@ check I-06 'sem namespaces do host (net, pid, ipc, uts, user)' i06
 check I-07 'security_opt sem seccomp/apparmor unconfined' \
     bash -c '! grep -qiE "unconfined" <<<"$1"' _ "$(inspect "${NAME}" '{{json .HostConfig.SecurityOpt}}')"
 
-check I-08 'configuração do OpenCode, firewall e script de snapshots não são graváveis pelo agente' \
-    in_dev "! test -w /etc/opencode && ! test -w /etc/opencode/opencode.jsonc && ! test -w ${LIBEXEC}/netfilter && ! test -w ${LIBEXEC}/snapshot"
+check I-08 'configuração do OpenCode, firewall e scripts de cópia e de portas não são graváveis pelo agente' \
+    in_dev "! test -w /etc/opencode && ! test -w /etc/opencode/opencode.jsonc && ! test -w ${LIBEXEC} && ! test -w ${LIBEXEC}/netfilter && ! test -w ${LIBEXEC}/snapshot && ! test -w ${LIBEXEC}/workcopy && ! test -w ${LIBEXEC}/forward"
 
 # I-15: uma compilação ou um teste em loop não pode travar o host. Cada
 # limite exige o controlador correspondente do cgroup v2 delegado ao usuário.
@@ -328,16 +693,40 @@ fi
 check I-16 'agente com limite de processos' \
     bash -c '[[ "$1" -gt 0 ]]' _ "$(inspect "${NAME}" '{{.HostConfig.PidsLimit}}')"
 
+# I-60: o limite de memória só segura o host se não houver swap além dele:
+# sem isso um processo descontrolado enche o swap (o host trava) antes de o
+# kernel encerrá-lo. Confere a configuração e o que o cgroup aplica de fato.
+i60() {
+    local c memory swap
+    for c in "${NAME}" "${NET_NAME}"; do
+        memory="$(inspect "${c}" '{{.HostConfig.Memory}}')"
+        swap="$(inspect "${c}" '{{.HostConfig.MemorySwap}}')"
+        [[ "${swap}" == "${memory}" ]] || { echo "${c}: memória ${memory}, memória+swap ${swap}"; return 1; }
+    done
+    in_dev '[[ ! -e /sys/fs/cgroup/memory.swap.max || "$(cat /sys/fs/cgroup/memory.swap.max)" == 0 ]]' \
+        || { echo "memory.swap.max do agente: $(in_dev 'cat /sys/fs/cgroup/memory.swap.max')"; return 1; }
+}
+if has_controller memory; then
+    check I-60 'limite de memória sem swap adicional (agente e container de rede)' i60
+else
+    skip I-60 'limite de memória sem swap adicional (cgroup v2 sem o controlador memory delegado)'
+fi
+
 # ---------------------------------------------------------------------------
 section 'Isolamento: arquivos, sockets e dispositivos'
 # ---------------------------------------------------------------------------
 
-workspace="$(inspect "${NAME}" '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}')"
+mounted="$(inspect "${NAME}" '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}')"
+project="$(inspect "${NAME}" '{{index .Config.Labels "ai.sandbox.workspace"}}')"
+workspace="${mounted}"
+[[ -z "${WORK_VOLUME}" ]] || workspace="${project}"
 
 # I-10: /workspace é o projeto do usuário; nunca HOME, /, a raiz do repo ou
 # algo que contenha o blackbox (o agente poderia reescrever o próprio sandbox).
+# No modo isolado é a cópia, num volume (I-61), e o projeto continua sendo a
+# pasta conferida aqui: é para ela que o `apply` leva as mudanças.
 i10() {
-    [[ -n "${workspace}" ]] || { echo '/workspace não montado'; return 1; }
+    [[ -n "${mounted}" && -n "${workspace}" ]] || { echo '/workspace não montado'; return 1; }
     local ws
     ws="$(realpath -e "${workspace}" 2>/dev/null || echo "${workspace}")"
     case "${ws}" in
@@ -351,12 +740,19 @@ check I-10 "workspace restrito (${workspace:-?})" i10
 
 # I-11: mounts do agente só nos destinos previstos pelos perfis. O volume de
 # snapshots não está na lista: se aparecer aqui, o agente poderia apagá-los.
+# O volume do socket de portas guarda só esse socket, e o da cópia isolada só
+# pode aparecer em /workspace.
 i11() {
     local type name src dst rw bad=()
     while IFS='|' read -r type name src dst rw; do
         [[ -n "${type}" ]] || continue
         case "${type}:${dst}" in
-            bind:/workspace) ;;
+            bind:/workspace)
+                [[ -z "${WORK_VOLUME}" ]] || bad+=("modo isolado com o projeto montado: ${src}") ;;
+            volume:/workspace)
+                [[ -n "${WORK_VOLUME}" && "${name}" == "${WORK_VOLUME}" ]] || bad+=("volume inesperado ${name}:${dst}") ;;
+            volume:/run/sandbox-forward)
+                [[ "${name}" == "${FORWARD_VOLUME}" ]] || bad+=("volume inesperado ${name}:${dst}") ;;
             volume:*)
                 [[ " ${DEV_VOLUMES} " == *" ${name} "* ]] || bad+=("volume inesperado ${name}:${dst}") ;;
             # Sockets/arquivos individuais da GUI, nunca diretórios inteiros.
@@ -393,6 +789,24 @@ i13() {
 }
 check I-13 '/dev contém apenas dispositivos previstos para o perfil' i13
 
+# I-61: no modo isolado o agente não enxerga o projeto, só a cópia: nenhum
+# mount vem da pasta do projeto, e /workspace é a subpasta "tree" do volume
+# (a linha de base que o `apply` usa fica ao lado dela, fora do alcance).
+i61() {
+    local sources
+    sources="$(inspect "${NAME}" '{{range .Mounts}}{{.Type}}|{{.Source}}{{"\n"}}{{end}}')"
+    ! grep -E "^bind\|${project}(/|\$)" <<<"${sources}" || { echo 'a pasta do projeto está montada no agente'; return 1; }
+    [[ "$(inspect "${NAME}" '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Type}}:{{.Name}}:{{.SubPath}}{{end}}{{end}}')" == "volume:${WORK_VOLUME}:tree" ]] \
+        || { echo '/workspace não é a subpasta tree do volume da cópia'; return 1; }
+    in_dev '[[ "${SANDBOX_ISOLATED:-}" == 1 ]] && ! test -e /workspace/base.json' \
+        || { echo 'a linha de base da cópia está ao alcance do agente'; return 1; }
+}
+if [[ -n "${WORK_VOLUME}" ]]; then
+    check I-61 'modo isolado: o agente vê a cópia, não o projeto nem a linha de base' i61
+else
+    skip I-61 'modo isolado: o agente vê a cópia, não o projeto (este projeto está em modo direto)'
+fi
+
 # I-14: segredos de provedores não podem ser herdados do host. Só nomes são
 # exibidos, nunca valores.
 check I-14 'nenhuma variável com cara de credencial no ambiente do agente' \
@@ -424,18 +838,50 @@ i41() {
 }
 check I-41 'container de rede em namespace privado (pasta), sem redes compartilhadas' i41
 
-# I-23: portas só em loopback (perfil ports) e só pelo container de rede.
+# I-23: o namespace de rede do agente não publica portas, nem pelo agente nem
+# pelo container de rede. Uma porta só chega ao host pelo encaminhador
+# (I-62), que fica em outro namespace e publica só em loopback.
 i23() {
-    local line bad=()
+    local c ports
+    for c in "${NAME}" "${NET_NAME}"; do
+        ports="$(inspect "${c}" '{{range $p, $b := .NetworkSettings.Ports}}{{$p}} {{end}}{{range $p, $b := .HostConfig.PortBindings}}{{$p}} {{end}}' | xargs)"
+        [[ -z "${ports}" ]] || { echo "${c} publica portas: ${ports}"; return 1; }
+    done
+}
+check I-23 'agente e container de rede não publicam portas' i23
+
+# I-62: o encaminhador de portas tem rede própria (é assim que o host chega
+# aos servidores do sandbox), então não pode ter mais nada: nenhuma
+# capability, raiz somente leitura, só o volume do socket e portas só em
+# 127.0.0.1. Ele não entra no namespace do agente nem no do host.
+i62() {
+    local mode mounts line bindings bad=()
+    [[ "$(inspect "${FORWARD_NAME}" '{{.HostConfig.Privileged}}')" == false ]] || bad+=('privileged')
+    [[ "$(inspect "${FORWARD_NAME}" '{{.HostConfig.ReadonlyRootfs}}')" == true ]] || bad+=('raiz gravável')
+    [[ "$(inspect "${FORWARD_NAME}" '{{.Config.User}}')" == 1000:1000 ]] || bad+=('não roda como 1000:1000')
+    mode="$(inspect "${FORWARD_NAME}" '{{.HostConfig.NetworkMode}}')"
+    [[ "${mode}" == pasta ]] || bad+=("NetworkMode=${mode}")
+    mounts="$(inspect "${FORWARD_NAME}" '{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}} {{end}}' | xargs)"
+    [[ "${mounts}" == "volume:${FORWARD_VOLUME}:/run/sandbox-forward" ]] || bad+=("mounts: ${mounts:-nenhum}")
+    # Sem engolir o erro: um template inválido não pode virar "nenhuma porta".
+    bindings="$(podman inspect --format '{{range $p, $b := .HostConfig.PortBindings}}{{range $b}}{{$p}}={{.HostIP}}{{"\n"}}{{end}}{{end}}' "${FORWARD_NAME}" 2>&1)" \
+        || { echo "não foi possível ler as portas do encaminhador: ${bindings}"; return 1; }
+    [[ -n "${bindings//[[:space:]]/}" ]] || bad+=('nenhuma porta publicada')
     while read -r line; do
         [[ -n "${line}" ]] || continue
-        [[ "${line#*=}" == 127.0.0.1 || "${line#*=}" == ::1 ]] || bad+=("porta ${line}")
-    done < <(inspect "${NET_NAME}" '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{$p}}={{.HostIP}}{{"\n"}}{{end}}{{end}}')
-    [[ "${profile}" == *ports* || -z "$(inspect "${NET_NAME}" '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{$p}}{{end}}{{end}}')" ]] \
-        || bad+=("portas publicadas fora do perfil ports")
+        [[ "${line#*=}" == 127.0.0.1 ]] || bad+=("porta fora de loopback: ${line}")
+    done <<<"${bindings}"
+    if [[ "$(inspect "${FORWARD_NAME}" '{{.State.Running}}')" == true ]]; then
+        podman exec "${FORWARD_NAME}" sh -c 'grep -qx "NoNewPrivs:[[:space:]]*1" /proc/self/status && grep -qx "CapBnd:[[:space:]]*0000000000000000" /proc/self/status && [ "$(id -u)" = 1000 ]' \
+            || bad+=('capabilities, no-new-privileges ou UID fora do previsto')
+    fi
     [[ "${#bad[@]}" == 0 ]] || { printf '%s\n' "${bad[@]}"; return 1; }
 }
-check I-23 'portas publicadas apenas em loopback e apenas no perfil ports' i23
+if [[ "${forward_exists}" == 1 ]]; then
+    check I-62 'encaminhador de portas: sem capabilities, somente leitura, rede pasta, só o socket, só loopback' i62
+else
+    skip I-62 "encaminhador de portas (nenhuma porta publicada; os argumentos são conferidos em S-18)"
+fi
 
 # ---------------------------------------------------------------------------
 section 'Isolamento: container de rede e firewall'
@@ -485,6 +931,9 @@ i56() {
 check I-56 'firewall carregado: policy drop, IPv6 e faixas locais rejeitados' i56
 
 # I-57: a única exceção local é a porta 53 dos resolvedores do resolv.conf.
+# São três regras de aceite (loopback, DNS, IPv4 público); não há mais a de
+# conexões estabelecidas: nada entra neste namespace de fora, então ela só
+# servia para deixar passar respostas a endereços locais.
 i57() {
     local rule allowed resolvers
     rule="$(podman exec "${NET_NAME}" "${LIBEXEC}/netfilter" status | grep 'dport 53 accept')"
@@ -492,8 +941,8 @@ i57() {
     allowed="$(grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' <<<"${rule}" | sort -u | xargs)"
     resolvers="$(in_net "awk '\$1 == \"nameserver\" && \$2 !~ /:/ {print \$2}' /etc/resolv.conf | sort -u | xargs")"
     [[ -n "${allowed}" && "${allowed}" == "${resolvers}" ]] || { echo "DNS liberado para '${allowed}', resolvedores '${resolvers}'"; return 1; }
-    [[ "$(podman exec "${NET_NAME}" "${LIBEXEC}/netfilter" status | grep -c ' accept$')" == 4 ]] \
-        || { echo 'regras de aceite além de loopback, respostas, DNS e IPv4 público'; return 1; }
+    [[ "$(podman exec "${NET_NAME}" "${LIBEXEC}/netfilter" status | grep -c ' accept$')" == 3 ]] \
+        || { echo 'regras de aceite além de loopback, DNS e IPv4 público'; return 1; }
 }
 check I-57 'única exceção local: porta 53 dos resolvedores' i57
 
