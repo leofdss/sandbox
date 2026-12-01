@@ -28,6 +28,9 @@ printf 'login shell: fish + starship\n'
 test "$(command -v distrobox)" = /usr/local/bin/distrobox
 test "$(PATH=/usr/local/libexec/sandbox/distrobox-bin:${PATH} command -v podman)" = /usr/local/libexec/sandbox/distrobox-bin/podman
 printf 'distrobox wrapper: ok\n'
+# sudo needs no password, as in distrobox and devcontainer images.
+test "$(sudo -n id -u)" = 0 || fail 'sudo does not work without a password'
+printf 'passwordless sudo: ok\n'
 
 # Shared libraries that headless browsers (Chromium of Playwright/Puppeteer,
 # downloaded into HOME) need and that cannot be installed without root.
@@ -130,10 +133,14 @@ done
     || fail "port 53 is open to ${not_resolver}, which is not a resolver"
 printf 'host, local network, metadata addresses and IPv6: rejected\n'
 
-# The agent cannot read or change the rules, not even as root of a nested
-# user namespace: the network namespace belongs to the network container.
+# The agent cannot read or change the rules, not even as root (sudo) or as
+# root of a nested user namespace: the network namespace belongs to the
+# network container.
 if nft list ruleset >/dev/null 2>&1; then
     fail 'the agent can read the firewall rules'
+fi
+if sudo -n nft list ruleset >/dev/null 2>&1; then
+    fail 'root (sudo) can read the firewall rules'
 fi
 if unshare -Ur nft list ruleset >/dev/null 2>&1; then
     fail 'a nested user namespace can read the firewall rules'

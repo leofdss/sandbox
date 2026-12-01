@@ -41,11 +41,11 @@ A barreira de segurança é o container: o agente não alcança o host nem a red
 
 | Ação | Regra |
 |---|---|
-| Shell, buscas, `webfetch`, `websearch` | `allow` |
+| Shell (inclusive `sudo`, que é root só dentro do container), buscas, `webfetch`, `websearch` | `allow` |
 | Editar arquivos do projeto (agente `build`) | `allow` |
-| `git push`, `npm`/`pnpm`/`yarn`/`cargo publish`, `twine upload`, `podman push` | `ask`: saem do sandbox e um snapshot não os desfaz |
+| `git push`, `npm`/`pnpm`/`yarn`/`cargo publish`, `twine upload`, `podman push`, com ou sem `sudo` na frente | `ask`: saem do sandbox e um snapshot não os desfaz |
 | Editar `opencode.jsonc`, `AGENTS.md` e `.opencode/**` do projeto; `skill`; subagentes que não sejam `reviewer`, `security-reviewer` e `explore` | `ask` |
-| `sudo`, `doas`, `su`, `podman system reset` | `deny` |
+| `doas`, `su`, `podman system reset` | `deny` |
 | Ler `.env`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`; editar `.env`; pastas fora de `/workspace` | `deny`, por regra e por policy |
 
 Essas regras valem para todos os agentes. No agente `plan`, a edição de arquivos continua negada pela regra embutida do OpenCode, mas o shell é liberado como nos outros: "somente planejar" não é uma garantia contra um comando que altere arquivos, e sim o snapshot do workspace. Os revisores começam com deny-all e não herdam o shell liberado.

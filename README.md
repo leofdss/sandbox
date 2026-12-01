@@ -95,6 +95,7 @@ Consulte o [modelo de ameaças e limites](blackbox/docs/SECURITY.md): container 
 │   ├── config/opencode/              políticas do OpenCode e o resumo que o agente lê
 │   ├── config/sandbox.fish           shell interativo (fish + starship)
 │   ├── config/distrobox.conf         padrões do distrobox
+│   ├── config/sudoers                sudo sem senha dentro do container
 │   ├── .opencode/                    agentes revisores e comando /verify
 │   └── docs/                         arquitetura, segurança, GUI, OpenCode e fontes
 └── sandbox/                          lugar sugerido para os seus projetos
@@ -337,7 +338,15 @@ cp blackbox/.env.example blackbox/.env
 
 `./sandbox.sh shell` (e `gui` sem comando) abre **fish** com prompt **starship**, independente do shell do host: o shell de login do usuário no container é `/usr/bin/fish`. O prompt usa o preset `no-nerd-font` em `/etc/starship.toml`, que funciona em qualquer terminal sem fontes especiais; um `~/.config/starship.toml` pessoal tem prioridade. Bash continua instalado e é usado pelos scripts.
 
-Não há root no sandbox. Ferramentas de usuário são instaladas no `HOME`, que é um volume e persiste: `npm install -g` (vai para `~/.local`), `pip install --user`, `cargo install`, `rustup`. A imagem já traz o `tmux` e as bibliotecas de que navegadores headless precisam (o Chromium baixado pelo Playwright ou pelo Puppeteer).
+Ferramentas de usuário são instaladas no `HOME`, que é um volume e persiste: `npm install -g` (vai para `~/.local`), `pip install --user`, `cargo install`, `rustup`. A imagem já traz o `tmux` e as bibliotecas de que navegadores headless precisam (o Chromium baixado pelo Playwright ou pelo Puppeteer).
+
+O `sudo` funciona sem senha, como num distrobox ou num devcontainer. Ele dá root só dentro do container: não alcança o host, a rede local nem o firewall (veja [SECURITY.md](blackbox/docs/SECURITY.md#sudo-sem-senha-no-container-do-agente)). Serve para experimentar pacotes do Fedora:
+
+```bash
+sudo dnf install -y postgresql
+```
+
+O que for instalado assim some quando o container é recriado. Evite `sudo` para criar arquivos no projeto: eles ficam com outro dono no host (`sudo chown -R podman: CAMINHO`, dentro do sandbox, desfaz).
 
 Para pacotes de sistema de que o projeto precisa sempre, declare-os no host; o `sandbox` cria uma imagem só para o projeto, e eles sobrevivem à recriação:
 
@@ -349,7 +358,7 @@ Para pacotes de sistema de que o projeto precisa sempre, declare-os no host; o `
 
 A lista fica no host (`~/.config/sandbox-ai/`), fora do alcance do agente, e vale no próximo `up`, `shell` ou `ai`.
 
-Para experimentar pacotes sem mudar a imagem, use o **distrobox**, que cria ambientes de outras distribuições sobre o Podman aninhado, com `/workspace` e o `HOME` do sandbox montados, e onde `sudo` funciona:
+Para pacotes de outra distribuição, use o **distrobox**, que cria ambientes sobre o Podman aninhado, com `/workspace` e o `HOME` do sandbox montados, e onde `sudo` também funciona:
 
 ```bash
 ./sandbox.sh shell

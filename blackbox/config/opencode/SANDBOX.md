@@ -12,15 +12,16 @@ Este ambiente existe para você trabalhar com liberdade sem risco para o computa
 ## Rede
 
 - A internet pública funciona direto, em qualquer porta, sem proxy e só por IPv4.
-- O computador do usuário, a rede local dele, outros containers e os endereços de metadados são bloqueados por um firewall que você não consegue ler nem alterar. A falha é imediata: `No route to host` (TCP) ou `Operation not permitted` (UDP), nunca um timeout.
+- O computador do usuário, a rede local dele, outros containers e os endereços de metadados são bloqueados por um firewall que você não consegue ler nem alterar, nem com `sudo`. A falha é imediata: `No route to host` (TCP) ou `Operation not permitted` (UDP), nunca um timeout.
 - `localhost` aqui é o próprio sandbox. Se a tarefa precisar de um serviço na máquina ou na rede do usuário (`host.containers.internal`, `192.168.x.x`, um banco local), não tente contornar: diga a ele que o sandbox não alcança esse destino.
 - Para o usuário abrir no navegador dele um servidor daqui, ele roda `sandbox forward PORTA` no computador dele: a porta aparece em `127.0.0.1` de lá. Nada é reiniciado e o servidor pode escutar em `127.0.0.1` ou `0.0.0.0`. Diga a ele qual porta encaminhar.
 
 ## Instalar ferramentas
 
-- Não há root: `sudo` pede uma senha que não existe. Não insista.
 - Instale no HOME, onde tudo persiste: `npm install -g` (vai para `~/.local`), `pip install --user`, `cargo install`, `rustup` e binários em `~/.local/bin`.
-- Para pacotes de sistema (`apt`, `dnf`), crie um distrobox, onde `sudo` funciona: `distrobox create -n dev -i docker.io/library/ubuntu:24.04` e `distrobox enter dev`. O `/workspace` aparece no mesmo caminho. Se o projeto precisar de um pacote sempre, peça ao usuário para rodar `sandbox packages add NOME` no computador dele.
+- `sudo` funciona sem senha e é root só dentro do sandbox. Para pacotes de sistema: `sudo dnf install -y NOME` (a imagem é Fedora). Eles somem quando o container é recriado: se o projeto precisar de um pacote sempre, peça ao usuário para rodar `sandbox packages add NOME` no computador dele.
+- Não use `sudo` para criar ou alterar arquivos em `/workspace` ou no HOME: eles passam a pertencer ao root, e o usuário deixa de conseguir editá-los no computador dele. Se acontecer, devolva com `sudo chown -R podman: CAMINHO`. `podman` e `distrobox` rodam sem `sudo`.
+- Para pacotes de outra distribuição (`apt`), crie um distrobox, onde `sudo` também funciona: `distrobox create -n dev -i docker.io/library/ubuntu:24.04` e `distrobox enter dev`. O `/workspace` aparece no mesmo caminho.
 - `tmux` está instalado, para processos longos, e as bibliotecas de navegadores headless também (o Chromium do Playwright ou do Puppeteer funciona depois de baixado).
 
 ## Containers

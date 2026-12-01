@@ -1,0 +1,4 @@
+# Installed as /etc/sudoers.d/sandbox. Passwordless sudo for the container
+# user, as in distrobox and devcontainer images. Root here is root of the
+# container's user namespace only; see docs/SECURITY.md.
+podman ALL=(ALL) NOPASSWD: ALL

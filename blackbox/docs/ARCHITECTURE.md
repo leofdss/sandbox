@@ -57,7 +57,7 @@ O shell de login do usuário no container é fish com starship (binário estáti
 
 O distrobox é empacotado pelo Fedora e roda sobre o Podman aninhado. Links em `/usr/local/bin` passam os comandos `distrobox*` por `scripts/distrobox-wrapper.sh`, que coloca o shim `scripts/distrobox-podman.sh` primeiro no `PATH` apenas para o distrobox.
 
-Não há root no container do agente. Ferramentas de usuário vão para o `HOME` persistente (`npm install -g` usa `~/.local`; `~/.local/bin` e `~/.cargo/bin` estão no `PATH`); pacotes de sistema ficam num distrobox, onde `sudo` funciona, ou na imagem do projeto.
+O usuário do container tem `sudo` sem senha ([`config/sudoers`](../config/sudoers)); o root que ele dá existe só no user namespace do container (veja [SECURITY.md](SECURITY.md#sudo-sem-senha-no-container-do-agente)). Ferramentas de usuário vão para o `HOME` persistente (`npm install -g` usa `~/.local`; `~/.local/bin` e `~/.cargo/bin` estão no `PATH`). Pacotes de sistema instalados com `sudo dnf install` duram até o container ser recriado; os permanentes ficam na imagem do projeto, e os de outras distribuições, num distrobox.
 
 ### Pacotes por projeto
 

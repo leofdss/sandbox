@@ -563,7 +563,7 @@ h07() {
     while read -r container in_image in_repo; do
         [[ -n "${container}" ]] || continue
         cmp -s <(podman exec "${container}" cat "${in_image}") "${ROOT_DIR}/${in_repo}" \
-            || { echo "${in_image} da imagem difere de ${in_repo}; rode ./sandbox build"; return 1; }
+            || { echo "${in_image} em ${container} difere de ${in_repo}; rode ./sandbox build (se a imagem já é a atual, o arquivo foi alterado dentro do container: ./sandbox down e ./sandbox up)"; return 1; }
     done <<LIST
 $([[ "${forward_exists}" != 1 ]] || printf '%s %s/forward scripts/forward.py' "${FORWARD_NAME}" "${LIBEXEC}")
 ${NET_NAME} ${LIBEXEC}/netfilter scripts/netfilter.sh
@@ -672,8 +672,44 @@ check I-06 'sem namespaces do host (net, pid, ipc, uts, user)' i06
 check I-07 'security_opt sem seccomp/apparmor unconfined' \
     bash -c '! grep -qiE "unconfined" <<<"$1"' _ "$(inspect "${NAME}" '{{json .HostConfig.SecurityOpt}}')"
 
-check I-08 'configuração do OpenCode, firewall e scripts de cópia e de portas não são graváveis pelo agente' \
+# I-08: os arquivos gerenciados da imagem não são graváveis pelo usuário do
+# agente: um comando descuidado (um `sed -i`, um `rm -rf` no lugar errado) não
+# os altera. Com sudo o agente consegue alterá-los, e isso é aceito (veja
+# docs/SECURITY.md, "sudo sem senha no container do agente"): a mudança fica
+# na camada descartável do container dele, o firewall, os snapshots e a cópia
+# isolada rodam em outros containers a partir da imagem, e H-07 acusa os
+# scripts e as políticas que compara.
+check I-08 'configuração do OpenCode, firewall e scripts de cópia e de portas não são graváveis pelo usuário do agente (sem sudo)' \
     in_dev "! test -w /etc/opencode && ! test -w /etc/opencode/opencode.jsonc && ! test -w ${LIBEXEC} && ! test -w ${LIBEXEC}/netfilter && ! test -w ${LIBEXEC}/snapshot && ! test -w ${LIBEXEC}/workcopy && ! test -w ${LIBEXEC}/forward"
+
+# I-63: o sudo sem senha dá root só dentro do user namespace do container: o
+# UID 0 dele é um UID subordinado no host, não o usuário que chamou o Podman.
+# As capabilities desse root são as do bounding set (I-04), sem SYS_ADMIN nem
+# NET_ADMIN: no namespace do container ele não monta nada, não cria
+# dispositivos e não lê nem altera o firewall, nem passando por um user
+# namespace aninhado. O nft tem de falhar por falta de permissão: falhar por
+# outro motivo (o nft removido, por exemplo) não provaria nada.
+i63() {
+    local eff name bit bad=() via out
+    eff="$(in_dev 'sudo -n awk "/^CapEff/ {print \$2}" /proc/self/status')" && [[ "${eff}" =~ ^[0-9a-f]+$ ]] \
+        || { echo 'sudo -n não funcionou no container do agente; se a imagem é a atual (H-04), recrie-o: ./sandbox down e ./sandbox up'; return 1; }
+    in_dev 'awk "\$1 == 0 && \$2 == 0 {bad = 1} END {exit bad}" /proc/self/uid_map' \
+        || { echo 'o UID 0 do container é o usuário do host (falta o keep-id?)'; return 1; }
+    for name in ${FORBIDDEN_CAPS}; do
+        bit="$(cap_bit "${name}")"
+        (( (16#${eff} >> bit) & 1 )) && bad+=("${name}")
+    done
+    [[ "${#bad[@]}" == 0 ]] || { echo "CapEff do root=${eff} contém: ${bad[*]}"; return 1; }
+    for via in '' 'unshare -Ur '; do
+        if out="$(in_dev "sudo -n ${via}nft list ruleset 2>&1")"; then
+            echo "o root do container (sudo ${via}nft) consegue ler o firewall"
+            return 1
+        fi
+        [[ "${out}" == *'Operation not permitted'* ]] \
+            || { echo "sudo ${via}nft falhou por outro motivo: ${out}"; return 1; }
+    done
+}
+check I-63 'sudo sem senha: root só dentro do container, sem capabilities proibidas nem acesso ao firewall' i63
 
 # I-15: uma compilação ou um teste em loop não pode travar o host. Cada
 # limite exige o controlador correspondente do cgroup v2 delegado ao usuário.

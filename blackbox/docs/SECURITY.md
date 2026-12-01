@@ -16,7 +16,7 @@ O projeto **não** promete conter um exploit de kernel, um adversário com contr
 | Filesystem | Somente o projeto escolhido em `/workspace`; nenhum `HOME` do host. Um sandbox por projeto. |
 | Workspace | Snapshot automático antes de cada sessão e a cada poucos minutos, num volume que o agente não monta. Modo isolado opcional: o agente trabalha numa cópia e só o `apply` escreve no projeto. |
 | Containers | Podman aninhado com storage dedicado por projeto; nenhum socket do motor do host. |
-| Privilégios | Sem `--privileged`, `SYS_ADMIN` ou root como usuário de execução; `NET_RAW` removido. |
+| Privilégios | Sem `--privileged` nem `SYS_ADMIN`; o agente roda como usuário comum e o `sudo` sem senha dá root só dentro do user namespace do container; `NET_RAW` removido. |
 | Recursos | Limites de memória (sem swap adicional), CPU e processos no container do agente. |
 | GUI | Wayland e mídia opcionais; somente os sockets necessários; GPU opt-in. |
 | Rede | Firewall no namespace de rede: internet pública IPv4 liberada; host, rede local e IPv6 rejeitados. Nenhuma porta publicada por padrão; o `forward` publica só em `127.0.0.1`, por um container à parte. |
@@ -48,7 +48,7 @@ A rejeição responde na hora: `No route to host` em TCP e `Operation not permit
 Por que a contenção se sustenta:
 
 - a decisão é do kernel, pelo IP de destino de cada pacote. Um nome que aponta para a rede local, um IP literal privado ou um DNS que muda de resposta (rebinding) caem na mesma regra;
-- o agente não tem `CAP_NET_ADMIN`, e o namespace de rede pertence ao user namespace do container de rede. Nem o root de um user namespace aninhado (Podman interno, distrobox com `--privileged`) consegue ler ou alterar as regras (checagens I-04 e I-58);
+- o agente não tem `CAP_NET_ADMIN`, e o namespace de rede pertence ao user namespace do container de rede. Nem o root do próprio container (`sudo`) nem o de um user namespace aninhado (Podman interno, distrobox com `--privileged`) consegue ler ou alterar as regras (checagens I-04, I-58 e I-63);
 - a falha é fechada. O container do agente só é criado depois que as regras estão carregadas; se o container de rede morrer, o agente fica sem rede;
 - o `localhost` do sandbox é dele mesmo: o `pasta` não encaminha o loopback nem o gateway para o host (padrão do Podman, conferido pela checagem I-59);
 - quando o host muda de rede (Wi-Fi, VPN, Docker), o próximo comando do `sandbox` recarrega as regras no lugar, sem recriar containers nem encerrar sessões;
@@ -151,7 +151,21 @@ O seccomp externo bloqueia `sethostname`, e a configuração aninhada desativa c
 
 ### Sem `no-new-privileges` no container do agente
 
-`newuidmap`/`newgidmap` usam mecanismos de transição necessários aos mapeamentos rootless. Ativar `no-new-privileges` no container do agente pode impedir o Podman aninhado. Por isso não adicionamos essa opção como "hardening" automático.
+`newuidmap`/`newgidmap` usam mecanismos de transição necessários aos mapeamentos rootless. Ativar `no-new-privileges` no container do agente pode impedir o Podman aninhado. Por isso não adicionamos essa opção como "hardening" automático. O `sudo` do agente depende da mesma transição.
+
+### `sudo` sem senha no container do agente
+
+O usuário do container (`podman`, UID 1000) usa `sudo` sem senha, como nas imagens do distrobox e de devcontainers ([`config/sudoers`](../config/sudoers)). Serve para instalar pacotes de sistema e ajustar o próprio container sem passar por um distrobox.
+
+O root obtido é o UID 0 do user namespace do container, que no host é um UID subordinado sem privilégio: não é o root do host nem o seu usuário. As capabilities dele são as do bounding set do container (checagem I-04), sem `SYS_ADMIN`, `NET_ADMIN`, `NET_RAW` nem `MKNOD`. Por isso, no namespace do container, ele não monta nada, não cria dispositivos e não lê nem altera o firewall (checagem I-63, que confere também o mapeamento do UID 0). Como qualquer processo do sandbox, ele pode criar user namespaces aninhados (é o que o Podman interno faz), que não dão acesso às regras nem outra saída de rede. Mounts, rede, seccomp e limites de memória, CPU e processos são os mesmos do usuário comum. O `sudo` só eleva no container do agente: os de rede e de portas têm `no-new-privileges`.
+
+O que muda, e é aceito:
+
+- o agente pode alterar tudo dentro do próprio container, inclusive as regras gerenciadas do OpenCode em `/etc/opencode` e os scripts em `/usr/local`. Essas regras deixam de ser imutáveis para ele; já eram uma segunda linha (veja [Permissões do OpenCode](#permissões-do-opencode)), e a contenção não depende delas. O firewall, os snapshots e a cópia isolada rodam em outros containers, a partir da imagem, e não são afetados. `./sandbox validate` acusa alterações nos scripts e nas políticas que compara com o repositório (checagem H-07; não cobre todo o sistema do container), e recriar o container (`./sandbox down` e `./sandbox up`) devolve tudo ao estado da imagem;
+- arquivos criados com `sudo` em `/workspace` ou no `HOME` pertencem ao root do container, que no host é um UID subordinado: fora do sandbox você pode não conseguir editá-los nem apagá-los. Dentro do sandbox, `sudo chown -R podman: CAMINHO` devolve a propriedade; no host, `podman unshare chown -R 0:0 CAMINHO` faz o mesmo. No modo isolado, o `apply` leva o dono junto com o arquivo e não percebe uma troca de dono feita depois: corrija na cópia antes de aplicar ou, se já aplicou, no host. Isso já acontecia com o `sudo` de um distrobox;
+- pacotes instalados com `sudo dnf install` ficam na camada descartável do container e somem quando ele é recriado. Para os permanentes continua valendo `./sandbox packages`.
+
+Não troque esse `sudo` por `--user 0` e não adicione capabilities ao container do agente: é o bounding set que mantém esse root contido.
 
 ## O que o socket do host evitaria expor
 
@@ -171,7 +185,7 @@ Não coloque segredos em `.env`, `opencode.jsonc`, prompts ou `Containerfile`. `
 
 A única informação pessoal que sai do host para o sandbox é a identidade de autor do Git: o nome e o endereço da configuração global, copiados no primeiro uso para o `~/.gitconfig` do sandbox, onde ainda não houver uma. Não é uma credencial (aparece em todo commit), mas fica legível para qualquer agente em qualquer projeto; `SANDBOX_GIT_IDENTITY=0` desliga a cópia.
 
-O que o `sandbox` anota sobre cada projeto (caminho da pasta, lista de pacotes extras, modo isolado) fica no host, em `~/.config/sandbox-ai/`, que nenhum container monta e onde nenhum workspace pode ficar. O agente não consegue, portanto, acrescentar pacotes à imagem do projeto nem desligar o modo isolado. Os pacotes de `./sandbox packages` vêm dos repositórios do Fedora e são instalados como root durante o build de uma imagem derivada (`localhost/sandbox-ai:pkg-<hash>`), nunca no container em execução.
+O que o `sandbox` anota sobre cada projeto (caminho da pasta, lista de pacotes extras, modo isolado) fica no host, em `~/.config/sandbox-ai/`, que nenhum container monta e onde nenhum workspace pode ficar. O agente não consegue, portanto, acrescentar pacotes à imagem do projeto nem desligar o modo isolado. Os pacotes de `./sandbox packages` vêm dos repositórios do Fedora e são instalados como root durante o build de uma imagem derivada (`localhost/sandbox-ai:pkg-<hash>`), nunca no container em execução. O que o agente instala com `sudo dnf install` fica só na camada descartável do container dele, não na imagem.
 
 O `HOME` do sandbox é o volume `sandbox_home`, compartilhado por todos os projetos; as credenciais conectadas pela TUI ficam no volume `sandbox_opencode-data`. O que você criar ali (uma chave SSH, um token) fica ao alcance de qualquer agente em qualquer projeto. Por isso:
 
@@ -185,8 +199,8 @@ Volumes nomeados não são criptografados por este projeto: o usuário do host e
 A fronteira de segurança é o container, não a confirmação de cada comando: o agente não alcança o host nem a rede local, e o workspace tem snapshot. Pedir aprovação para tudo recriaria a supervisão manual que o sandbox existe para dispensar, e treina a aprovar sem ler. Por isso as regras gerenciadas ([`config/opencode/opencode.jsonc`](../config/opencode/opencode.jsonc)) são:
 
 - shell, buscas e acesso à web: `allow`;
-- o que sai do sandbox e não é desfeito por um snapshot (`git push`, `npm`/`pnpm`/`yarn`/`cargo publish`, `twine upload`, `podman push`): `ask`;
-- `sudo`, `doas`, `su` (não há root; ficariam esperando uma senha) e `podman system reset`: `deny`;
+- o que sai do sandbox e não é desfeito por um snapshot (`git push`, `npm`/`pnpm`/`yarn`/`cargo publish`, `twine upload`, `podman push`, com ou sem `sudo` na frente): `ask`;
+- `doas` e `su` (ficariam esperando uma senha que não existe) e `podman system reset`: `deny`. O `sudo` não pede senha e segue a regra geral do shell: o root que ele dá não sai do container (veja [`sudo` sem senha no container do agente](#sudo-sem-senha-no-container-do-agente));
 - `external_directory`: `deny` por regra e policy;
 - leitura de `.env`, de chaves (`*.pem`, `*.key`) e de padrões de chave privada, e edição de `.env`: `deny`, para não levar segredos ao contexto do modelo;
 - revisores: deny-all seguido de allow somente para leitura e inspeção Git.

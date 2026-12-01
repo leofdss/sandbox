@@ -33,10 +33,19 @@
     { "action": "shell", "resource": "cargo publish *", "effect": "ask" },
     { "action": "shell", "resource": "twine upload *", "effect": "ask" },
     { "action": "shell", "resource": "podman push *", "effect": "ask" },
+    // The same through sudo, which otherwise follows the general shell rule:
+    // it needs no password and its root stays inside the sandbox.
+    { "action": "shell", "resource": "sudo git push *", "effect": "ask" },
+    { "action": "shell", "resource": "sudo npm publish *", "effect": "ask" },
+    { "action": "shell", "resource": "sudo pnpm publish *", "effect": "ask" },
+    { "action": "shell", "resource": "sudo yarn publish *", "effect": "ask" },
+    { "action": "shell", "resource": "sudo cargo publish *", "effect": "ask" },
+    { "action": "shell", "resource": "sudo twine upload *", "effect": "ask" },
+    { "action": "shell", "resource": "sudo podman push *", "effect": "ask" },
 
-    // There is no root here (sudo would wait for a password forever) and a
-    // store reset would destroy every nested container of the project.
-    { "action": "shell", "resource": "sudo *", "effect": "deny" },
+    // su would ask for the root password, which does not exist, and doas is
+    // not installed; a store reset would destroy every nested container of
+    // the project.
     { "action": "shell", "resource": "doas *", "effect": "deny" },
     { "action": "shell", "resource": "su *", "effect": "deny" },
     { "action": "shell", "resource": "podman system reset *", "effect": "deny" },
@@ -91,7 +100,6 @@
     { "action": "tool.use", "resource": "edit:*.env", "effect": "deny" },
     { "action": "tool.use", "resource": "edit:*.env.*", "effect": "deny" },
     { "action": "tool.use", "resource": "edit:*.env.example", "effect": "allow" },
-    { "action": "tool.use", "resource": "shell:sudo *", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:doas *", "effect": "deny" },
     { "action": "tool.use", "resource": "shell:podman system reset *", "effect": "deny" }
   ]

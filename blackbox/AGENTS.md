@@ -59,12 +59,12 @@ Use `VERIFY_PULL=0 sandbox-verify` para verificações sem baixar a imagem BusyB
 - O volume `sandbox_snapshots` nunca é montado no container do agente. No modo isolado, a pasta do projeto também não: só a subpasta `tree` do volume da cópia.
 - Portas só pelo container `<nome>-fwd`, só em `127.0.0.1`. Ele tem rede própria e por isso não recebe capabilities, mounts além do volume do socket, nem nada do host. Não publicar portas no container de rede nem no do agente, e não fazer o `-fwd` abrir conexões de saída.
 - O limite de memória vai sempre com `--memory-swap` igual: não remover.
-- Não usar `no-new-privileges` no container do agente: `newuidmap` e `newgidmap` são necessários para o rootless aninhado.
+- Não usar `no-new-privileges` no container do agente: `newuidmap` e `newgidmap` são necessários para o rootless aninhado, e o `sudo` também depende disso.
 - `/dev/fuse`, `label=disable` e `NET_ADMIN` no container de rede são exceções deliberadas. Explicar qualquer alteração em `docs/SECURITY.md`.
 - Não montar todo o `XDG_RUNTIME_DIR`. Expor somente os sockets necessários.
 - PipeWire/PulseAudio pode conceder acesso a microfone e outras fontes de mídia; não ativá-lo no perfil headless.
 - GPU, X11 e WSLg são opt-in. Preferir Wayland a X11.
-- Não dar `sudo` sem senha ao usuário do container: ele poderia reescrever as políticas gerenciadas em `/etc/opencode`. Pacotes de sistema ficam no distrobox.
+- O `sudo` sem senha do container do agente (`config/sudoers`) é uma exceção deliberada, pedida pelo usuário: dá root só dentro do user namespace do container. O que mantém esse root contido é o bounding set sem `SYS_ADMIN` nem `NET_ADMIN` e o fato de o firewall, os snapshots e a cópia isolada rodarem em outros containers: não adicionar capabilities ao agente, não trocar o `sudo` por `--user 0` e não mover essas funções para dentro dele. As políticas em `/etc/opencode` passam a ser alteráveis pelo agente; não contar com elas como barreira. Veja `docs/SECURITY.md`, "`sudo` sem senha no container do agente".
 - Não incluir tokens, cookies, chaves de provedores ou credenciais em arquivos versionados, `Containerfile`, logs ou prompts.
 - O repositório é **público**. Não usar `git commit --no-verify`, não desativar `core.hooksPath` e não remover regras de `.githooks/pre-commit`, `.gitignore` ou `.github/workflows/secret-scan.yml` para fazer um commit passar. Se o hook bloquear, parar e informar o usuário; usar `gitleaks:allow` somente para falso positivo confirmado pelo usuário.
 - Não executar `git push`, `sudo`, `doas`, `podman system reset`, `./sandbox reset`, `./sandbox rm`, `./sandbox prune` ou a remoção de volumes sem decisão explícita do usuário. O `reset` apaga as credenciais do OpenCode, o `HOME` persistente e os armazenamentos aninhados; `rm` e `prune` apagam os snapshots e a cópia isolada de um projeto.

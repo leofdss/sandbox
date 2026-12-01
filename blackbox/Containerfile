@@ -71,6 +71,7 @@ RUN dnf -y install \
       python3-pip \
       ripgrep \
       rsync \
+      sudo \
       tar \
       tmux \
       unzip \
@@ -158,6 +159,12 @@ COPY --chmod=0644 .opencode/agents /etc/opencode/agents
 COPY --chmod=0644 config/gitconfig /etc/gitconfig
 COPY --chmod=0644 config/bashrc.sh /etc/profile.d/sandbox.sh
 COPY --chmod=0644 config/sandbox.fish /etc/fish/conf.d/sandbox.fish
+# Passwordless sudo in the agent container. It only gives root of the
+# container's user namespace: the bounding set has no SYS_ADMIN or NET_ADMIN,
+# so the firewall and the host stay out of reach (docs/SECURITY.md). The
+# build fails if the rule does not parse.
+COPY --chmod=0440 config/sudoers /etc/sudoers.d/sandbox
+RUN visudo -cf /etc/sudoers.d/sandbox
 # Egress firewall, run by the separate network container that owns the
 # network namespace, and the workspace snapshot helper, run by a container
 # without network. Baked into the image: edits made in the agent container
