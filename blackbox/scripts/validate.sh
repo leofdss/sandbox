@@ -590,7 +590,9 @@ fi
 # H-08: os snapshots e a cópia isolada funcionam com o rsync e o Python da
 # imagem, que são os usados de verdade: os autotestes fazem a ida e volta
 # completa (criar, estragar, restaurar, aplicar) no mesmo tipo de container
-# sem rede em que essas operações rodam.
+# sem rede em que essas operações rodam. É como root, como aqui, que o
+# autoteste da cópia confere que o apply não leva o dono dos arquivos (o de
+# um arquivo criado com sudo) para o projeto.
 h08() {
     local script
     for script in snapshot workcopy; do

@@ -291,7 +291,7 @@ No modo padrão, o agente escreve direto na pasta do projeto e os snapshots são
 
 Como funciona:
 
-- O `apply` leva para o projeto os arquivos que o agente criou, alterou ou apagou, e traz para a cópia o que **você** mudou no projeto nesse meio-tempo. Antes, guarda um snapshot do projeto e outro da cópia.
+- O `apply` leva para o projeto os arquivos que o agente criou, alterou ou apagou, e traz para a cópia o que **você** mudou no projeto nesse meio-tempo. Antes, guarda um snapshot do projeto e outro da cópia. O que ele grava no projeto é sempre do seu usuário, mesmo que o agente tenha criado o arquivo com `sudo`.
 - Um arquivo alterado dos dois lados é um **conflito**: fica como está no projeto e o `apply` avisa. Rodar `apply` de novo para esse caminho aplica a versão do agente; `discard` fica com a sua.
 - Uma mudança do agente dentro de uma pasta que, no projeto, virou arquivo ou link fica **bloqueada**: nada é gravado através de um link. Ela continua na cópia até você resolver no projeto.
 - A pasta `.git` nunca sai da cópia: commits feitos pelo agente não chegam ao seu repositório, só os arquivos. Revise com `git diff` no host e faça o commit você mesmo. A cada `apply` ou `discard`, o `.git` da cópia volta a ser igual ao do projeto.
@@ -346,7 +346,7 @@ O `sudo` funciona sem senha, como num distrobox ou num devcontainer. Ele dá roo
 sudo dnf install -y postgresql
 ```
 
-O que for instalado assim some quando o container é recriado. Evite `sudo` para criar arquivos no projeto: eles ficam com outro dono no host (`sudo chown -R podman: CAMINHO`, dentro do sandbox, desfaz).
+O que for instalado assim some quando o container é recriado. Evite `sudo` para criar arquivos no projeto: eles ficam com outro dono no host (`sudo chown -R podman: CAMINHO`, dentro do sandbox, desfaz). No [modo isolado](#modo-isolado) isso fica na cópia: o `apply` grava no projeto como o seu usuário.
 
 Para pacotes de sistema de que o projeto precisa sempre, declare-os no host; o `sandbox` cria uma imagem só para o projeto, e eles sobrevivem à recriação:
 

@@ -20,7 +20,9 @@ Um caminho só é apagado ou sobrescrito no projeto quando o projeto não mudou
 desde a linha de base, e só é gravado quando as pastas acima dele são pastas
 de verdade no projeto (nunca através de um link). Só os arquivos voltam: o
 .git da raiz nunca sai da cópia (os commits feitos nela não chegam ao projeto)
-e é refeito a partir do projeto a cada `apply`.
+e é refeito a partir do projeto a cada `apply`. O dono também não volta: o que
+o `apply` grava no projeto é de quem o roda, mesmo que na cópia seja do root
+do sandbox (um arquivo criado com sudo).
 
 Quem chama garante que nada escreve na cópia durante `apply` e `discard`: o
 `sandbox` pausa o container do agente. O que fosse gravado nesse intervalo
@@ -52,6 +54,10 @@ SRC = os.environ.get("WORKCOPY_SRC", "/src")
 WORK = os.environ.get("WORKCOPY_WORK", "/work")
 # Sem dispositivos/arquivos especiais, como nos snapshots.
 RSYNC = ["rsync", "-a", "--no-D", "-H", "--numeric-ids", "--info=nonreg0"]
+# Da cópia para o projeto vai o conteúdo, não o dono. O root do sandbox é, no
+# host, um UID subordinado: um arquivo dele no projeto ficaria fora do alcance
+# do usuário.
+TO_PROJECT = ["--no-owner", "--no-group"]
 GIT_DIR = ".git"
 LIST_LIMIT = 15
 PENDING = 10
@@ -237,12 +243,12 @@ def patch(plan):
         )
 
 
-def transfer(source_root, target_root, paths, source, target):
+def transfer(source_root, target_root, paths, source, target, options=()):
     """Deixa os caminhos dados em target iguais aos de source.
 
     Devolve os que não puderam ser aplicados, inclusive o que fica dentro de
     um caminho que falhou. Uma pasta que o outro lado encheu depois não é
-    apagada: fica com o que tem.
+    apagada: fica com o que tem. options são argumentos a mais para o rsync.
     """
     wanted = set(paths)
     failed = set()
@@ -292,8 +298,8 @@ def transfer(source_root, target_root, paths, source, target):
         # O "./" é para o rsync não tomar por comentário um nome que começa
         # com "#" ou ";".
         result = subprocess.run(
-            RSYNC + ["-I", "--no-implied-dirs", "--from0", "--files-from=-",
-                     source_root + "/", target_root + "/"],
+            RSYNC + list(options) + ["-I", "--no-implied-dirs", "--from0", "--files-from=-",
+                                     source_root + "/", target_root + "/"],
             input=b"".join(b"./" + os.fsencode(p) + b"\0" for p in copies),
             check=False,
         )
@@ -376,7 +382,7 @@ def command_apply(arguments):
     if expected is not None and plan.digest() != expected:
         raise Failure("a cópia ou o projeto mudaram depois da lista mostrada; nada foi aplicado. "
                       "Rode 'sandbox apply' de novo")
-    failed = transfer(tree(), SRC, plan.chosen, plan.copy, plan.project)
+    failed = transfer(tree(), SRC, plan.chosen, plan.copy, plan.project, TO_PROJECT)
     applied = plan.chosen - failed
     held = plan.pending - applied
     entries, brought = resync(held)
@@ -423,6 +429,10 @@ def self_test():
                 return handle.read()
         except OSError:
             return None
+
+    def owner(root, path):
+        info = os.lstat(os.path.join(root, path))
+        return info.st_uid, info.st_gid
 
     def quiet(function, *arguments):
         saved = sys.stdout
@@ -554,6 +564,22 @@ def self_test():
         quiet(command_apply, [])
         expect("sem o arquivo do usuário, a troca é aplicada", "agora é arquivo", read(SRC, "d"))
 
+        # Arquivo criado com sudo no sandbox: na cópia é de outro usuário; no
+        # projeto fica de quem aplica. Só o root monta esse caso, e é como
+        # root que o apply roda no container auxiliar.
+        write(copy, "sudo/criado.txt", "s")
+        write(copy, "a.txt", "do root")
+        touched = ("sudo", "sudo/criado.txt", "a.txt")
+        foreign = os.geteuid() == 0
+        if foreign:
+            for path in touched:
+                os.chown(os.path.join(copy, path), 1, 1)
+        quiet(command_apply, [])
+        expect("apply leva o conteúdo do que é de outro usuário", ("s", "do root"), (read(SRC, "sudo/criado.txt"), read(SRC, "a.txt")))
+        # lib/real.js foi gravado no projeto por este processo.
+        expect("apply não leva o dono da cópia", [owner(SRC, "lib/real.js")] * 3, [owner(SRC, path) for path in touched])
+        expect("nada pendente após apply de outro dono", 0, quiet(command_status, []))
+
         # init não refaz uma cópia que já existe.
         write(copy, "a.txt", "não aplicado")
         quiet(command_init)
@@ -581,7 +607,8 @@ def self_test():
         print(f"self-test FALHOU: {failure}", file=sys.stderr)
     if failures:
         return 1
-    print("self-test ok: copiar, aplicar, preservar o projeto, conflito, caminho, link, plano, discard")
+    print("self-test ok: copiar, aplicar, preservar o projeto, conflito, caminho, link, plano, discard"
+          + (", dono" if foreign else " (dono: só como root)"))
     return 0
 
 
