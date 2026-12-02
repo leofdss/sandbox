@@ -95,7 +95,8 @@ Ambiente
   build                    constrói a imagem
   up                       inicia o perfil headless
   packages [add|remove PACOTE...]
-                           pacotes do Fedora instalados só para este projeto
+                           pacotes do Arch instalados só para este projeto;
+                           aur/NOME instala do AUR
   status                   sandboxes, portas, firewall e uso de disco
   logs                     acompanha os logs
   config [--gui [opções]]  mostra os argumentos do Podman para este workspace
@@ -430,17 +431,45 @@ ensure_image() {
     AGENT_IMAGE_ID="${IMAGE_ID}"
 }
 
-# Extra Fedora packages of one project, one name per line, kept on the host
-# (the agent cannot edit the list). Prints them sorted.
+# Extra packages of one project, one name per line, kept on the host (the
+# agent cannot edit the list). A plain name is a package or a group of the
+# official Arch repositories. "aur/NAME" is built from the AUR by yay: it has
+# to be asked for like that, so a mistyped name never ends up there. Prints
+# them sorted.
+PACKAGE_RE='^(aur/)?[A-Za-z0-9][A-Za-z0-9@+._-]*$'
 packages_of() {
     local file="$1" name list=()
     [[ -f "${file}" ]] || return 0
     while IFS= read -r name || [[ -n "${name}" ]]; do
         [[ -n "${name}" ]] || continue
-        [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9+._-]*$ ]] || die "nome de pacote inválido em ${file}: ${name}"
+        [[ "${name}" =~ ${PACKAGE_RE} ]] || die "nome de pacote inválido em ${file}: ${name}"
         list+=("${name}")
     done < "${file}"
     [[ "${#list[@]}" == 0 ]] || printf '%s\n' "${list[@]}" | LC_ALL=C sort -u
+}
+
+# The Containerfile of the image of a project, for the list that packages_of
+# printed. Official packages are installed by root, from the snapshot the base
+# image was built from: its databases are in the image, hence no "-y". "-Sp"
+# only resolves the names, so a wrong one fails once; the download is tried
+# again when a connection stalls, as in the Containerfile. AUR packages are
+# built by the user, as makepkg demands, with HOME in /tmp: the real one is a
+# volume, and whatever the build left in it would only take up space in the
+# image. "pacman -T" fails the build unless every one of them ended up
+# installed, whatever yay returned: once tagged, the image is never built
+# again.
+derived_containerfile() {
+    local name official=() aur=()
+    while IFS= read -r name; do
+        if [[ "${name}" == aur/* ]]; then aur+=("${name}"); else official+=("${name}"); fi
+    done <<<"$1"
+    printf 'FROM %s\nUSER root\n' "${IMAGE}"
+    [[ "${#official[@]}" == 0 ]] \
+        || printf 'RUN pacman -Sp %s >/dev/null && for attempt in 1 2 3; do pacman -S --noconfirm --needed %s && break; done && rm -rf /var/cache/pacman/pkg/* /var/log/pacman.log\n' "${official[*]}" "${official[*]}"
+    printf 'USER 1000:1000\n'
+    # shellcheck disable=SC2016  # $HOME belongs to the shell of the build
+    [[ "${#aur[@]}" == 0 ]] \
+        || printf 'RUN export HOME=/tmp/aur XDG_CONFIG_HOME=/tmp/aur/.config XDG_CACHE_HOME=/tmp/aur/.cache XDG_DATA_HOME=/tmp/aur/.local/share && mkdir -p "$HOME" && yay -S --noconfirm --needed --removemake --answerclean None --answerdiff None --answeredit None %s && pacman -T %s && sudo rm -rf /tmp/aur /var/cache/pacman/pkg/* /var/log/pacman.log\n' "${aur[*]}" "${aur[*]#aur/}"
 }
 
 # The tag depends on the base image and on the list: a rebuild of the base or
@@ -476,15 +505,11 @@ ensure_agent_image() {
         note "instalando os pacotes deste projeto na imagem: ${list//$'\n'/ }"
         context="$(mktemp -d)"
         # Package names were validated by packages_of; the build context is empty.
-        if ! podman build --tag "${tag}" --label ai.sandbox.derived=1 --file - "${context}" >&2 <<EOF
-FROM ${IMAGE}
-USER root
-RUN dnf -y install ${list//$'\n'/ } && dnf clean all && rm -rf /var/cache/dnf /var/log/dnf*
-USER 1000:1000
-EOF
+        if ! derived_containerfile "${list}" \
+            | podman build --tag "${tag}" --label ai.sandbox.derived=1 --file - "${context}" >&2
         then
             rmdir "${context}"
-            die "não foi possível instalar os pacotes deste projeto (confira os nomes com 'packages')."
+            die "não foi possível instalar os pacotes deste projeto (confira os nomes com 'packages'; os do AUR levam o prefixo aur/)."
         fi
         rmdir "${context}"
         AGENT_IMAGE_ID="$(podman image inspect "${tag}" --format '{{.Id}}')"
@@ -596,8 +621,9 @@ assemble() {
         --user 0:0
         --cap-drop ALL
         --cap-add NET_ADMIN
-        # The base image asks for its default capabilities through this
-        # label; without the override Podman logs an error on --cap-drop ALL.
+        # The image asks for its default capabilities through this label
+        # (see the Containerfile); without the override Podman logs an error
+        # on --cap-drop ALL.
         --label io.containers.capabilities=NET_ADMIN
         --read-only
         --image-volume ignore
@@ -665,12 +691,13 @@ assemble() {
         # The socket through which "sandbox forward" reaches servers of the
         # sandbox; nothing of the host is in this volume.
         --volume "${FORWARD_VOLUME}:${FORWARD_DIR}"
-        # Cover the two remaining VOLUME declarations of the base image so
-        # recreating the sandbox does not leak anonymous volumes. Rootful
-        # Podman is unsupported; rootless storage is the named volume above.
+        # Kept off the container layer: the storage path of rootful Podman
+        # (unused: it is unsupported, and rootless storage is the named volume
+        # above) and the large temporary files of nested pulls and builds.
         --tmpfs /var/lib/containers:rw,nosuid,nodev,size=64m,mode=1777
         --tmpfs /var/tmp:rw,nosuid,nodev,size=2g,mode=1777
-        # Needed by fuse-overlayfs for nested Podman; no /dev/dri or /dev/snd.
+        # For fuse-overlayfs, which nested Podman falls back to where native
+        # overlay does not work unprivileged; no /dev/dri or /dev/snd.
         --device /dev/fuse:/dev/fuse:rwm
         # Required by nested Podman on SELinux hosts. This does not disable
         # SELinux on the host; see docs/SECURITY.md for the trade-off.
@@ -1980,14 +2007,14 @@ case "${command_name}" in
                 if [[ -n "${package_list}" ]]; then
                     printf 'Pacotes extras de %s:\n%s\n' "${WORKSPACE_DIR}" "$(sed 's/^/    /' <<<"${package_list}")"
                 else
-                    printf 'Nenhum pacote extra para %s. Exemplo: %s packages add chromium\n' "${WORKSPACE_DIR}" "$(basename -- "$0")"
+                    printf 'Nenhum pacote extra para %s. Exemplo: %s packages add chromium (do AUR: aur/NOME)\n' "${WORKSPACE_DIR}" "$(basename -- "$0")"
                 fi
                 exit 0
                 ;;
             add|remove)
                 [[ "$#" -gt 0 ]] || die "packages ${action} requer ao menos um nome de pacote."
                 for name in "$@"; do
-                    [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9+._-]*$ ]] || die "nome de pacote inválido: ${name}"
+                    [[ "${name}" =~ ${PACKAGE_RE} ]] || die "nome de pacote inválido: ${name}"
                 done
                 mkdir -p "${STATE_DIR}"
                 printf '%s\n' "${WORKSPACE_DIR}" >"${STATE_DIR}/workspace"
@@ -1995,6 +2022,15 @@ case "${command_name}" in
                     # shellcheck disable=SC2086  # one name per line
                     printf '%s\n' ${package_list} "$@" | LC_ALL=C sort -u >"${file}.tmp"
                 else
+                    for name in "$@"; do
+                        if grep -qxF -- "${name}" <<<"${package_list}"; then
+                            continue
+                        elif grep -qxF -- "aur/${name}" <<<"${package_list}"; then
+                            note "AVISO: ${name} não está na lista; o que está nela é aur/${name}."
+                        else
+                            note "AVISO: ${name} não está na lista."
+                        fi
+                    done
                     { [[ -z "${package_list}" ]] || printf '%s\n' "${package_list}"; } \
                         | { grep -vxF -f <(printf '%s\n' "$@") || true; } >"${file}.tmp"
                 fi

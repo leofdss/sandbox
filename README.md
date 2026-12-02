@@ -70,7 +70,7 @@ Cada projeto tem o seu sandbox: um container rootless que só enxerga a pasta da
 - A rede é filtrada pelo kernel, não por um proxy: qualquer programa funciona sem configuração, e nenhum alcança o host, a LAN ou outros containers.
 - Memória (sem swap adicional), CPU e processos têm limite, para um build descontrolado não travar o computador.
 - Como o container é a barreira, o agente trabalha sem pedir confirmação a cada comando; só o que sai do sandbox (push, publicação) pede.
-- Imagem base, OpenCode e starship são fixados por digest/checksum para builds reproduzíveis.
+- A imagem é Arch Linux, com os repositórios oficiais e o AUR (`yay`) à mão. Imagem base, repositórios, OpenCode, starship e yay são fixados por digest, data ou checksum para builds reproduzíveis.
 
 Consulte o [modelo de ameaças e limites](blackbox/docs/SECURITY.md): container rootless reduz risco, mas não substitui VM para código hostil de alta severidade.
 
@@ -83,7 +83,7 @@ Consulte o [modelo de ameaças e limites](blackbox/docs/SECURITY.md): container 
 ├── blackbox/                         AMBIENTE: imagem, scripts e documentação técnica
 │   ├── AGENTS.md                     regras para quem altera o ambiente (pessoas e agentes)
 │   ├── sandbox                       script com todos os comandos (cria os containers)
-│   ├── Containerfile                 imagem rootless, OpenCode e starship verificados
+│   ├── Containerfile                 imagem Arch Linux rootless; OpenCode, starship e yay verificados
 │   ├── .env.example                  modelo das variáveis opcionais
 │   ├── scripts/netfilter.sh          firewall de saída (nftables)
 │   ├── scripts/snapshot.sh           snapshots e restauração do workspace e do HOME
@@ -95,6 +95,8 @@ Consulte o [modelo de ameaças e limites](blackbox/docs/SECURITY.md): container 
 │   ├── config/opencode/              políticas do OpenCode e o resumo que o agente lê
 │   ├── config/sandbox.fish           shell interativo (fish + starship)
 │   ├── config/distrobox.conf         padrões do distrobox
+│   ├── config/containers.conf        padrões do Podman aninhado
+│   ├── config/registries.conf        registry dos nomes de imagem sem registry (Docker Hub)
 │   ├── config/sudoers                sudo sem senha dentro do container
 │   ├── .opencode/                    agentes revisores e comando /verify
 │   └── docs/                         arquitetura, segurança, GUI, OpenCode e fontes
@@ -109,7 +111,7 @@ Regras de separação:
 
 ## Pré-requisitos do host
 
-- Linux x86_64 ou ARM64 (ou WSL2);
+- Linux x86_64 (ou WSL2): a imagem é Arch Linux, que só é publicado para essa arquitetura;
 - Podman rootless 5.x/6.x, com a rede `pasta` (padrão desde o Podman 5);
 - `/dev/fuse`, user namespaces e subordinate UIDs/GIDs configurados;
 - Bash, coreutils, `iproute2` (comando `ip`) e `flock` (do util-linux, presente em praticamente toda distribuição).
@@ -207,7 +209,7 @@ O `sandbox` recusa pastas amplas ou sensíveis: `/` e as pastas logo abaixo dela
 | `./sandbox.sh diff [NOME]` | Mostra o que mudou desde um snapshot (`-p` mostra o conteúdo). |
 | `./sandbox.sh restore [NOME] [-- CAMINHO...]` | Volta o workspace, ou só alguns caminhos, para um snapshot (padrão: o último). |
 | `./sandbox.sh isolate` / `apply` / `discard` | [Modo isolado](#modo-isolado): o agente trabalha numa cópia; `apply` leva as mudanças ao projeto. |
-| `./sandbox.sh packages add <pacote>` | Instala pacotes do Fedora só para este projeto. |
+| `./sandbox.sh packages add <pacote>` | Instala pacotes do Arch só para este projeto; `aur/<pacote>` instala do AUR. |
 | `./sandbox.sh verify` | Testa ferramentas, escrita, contenção de rede e Podman aninhado (de dentro do container). |
 | `./sandbox.sh validate` | Valida saúde e isolamento de fora e de dentro dos containers; `--static` só confere os arquivos. |
 | `./sandbox.sh gui` | Abre shell com Wayland e áudio detectado. |
@@ -340,23 +342,29 @@ cp blackbox/.env.example blackbox/.env
 
 Ferramentas de usuário são instaladas no `HOME`, que é um volume e persiste: `npm install -g` (vai para `~/.local`), `pip install --user`, `cargo install`, `rustup`. A imagem já traz o `tmux` e as bibliotecas de que navegadores headless precisam (o Chromium baixado pelo Playwright ou pelo Puppeteer).
 
-O `sudo` funciona sem senha, como num distrobox ou num devcontainer. Ele dá root só dentro do container: não alcança o host, a rede local nem o firewall (veja [SECURITY.md](blackbox/docs/SECURITY.md#sudo-sem-senha-no-container-do-agente)). Serve para experimentar pacotes do Fedora:
+O `sudo` funciona sem senha, como num distrobox ou num devcontainer. Ele dá root só dentro do container: não alcança o host, a rede local nem o firewall (veja [SECURITY.md](blackbox/docs/SECURITY.md#sudo-sem-senha-no-container-do-agente)). Serve para experimentar pacotes. A imagem é Arch Linux:
 
 ```bash
-sudo dnf install -y postgresql
+sudo pacman -S postgresql          # repositórios oficiais
+yay -S visual-studio-code-bin      # AUR; sem sudo, o yay pede quando precisa
 ```
+
+Os repositórios oficiais ficam congelados num dia fixo, que não é o do build (`ARCH_SNAPSHOT`, no `Containerfile`): `pacman -S` funciona sem `-y`, e `-Syu` não traz nada novo. O AUR não é congelado nem revisado pelo Arch: cada pacote é uma receita escrita por um usuário, que o `yay` baixa e executa (veja [SECURITY.md](blackbox/docs/SECURITY.md#pacotes-do-aur)).
 
 O que for instalado assim some quando o container é recriado. Evite `sudo` para criar arquivos no projeto: eles ficam com outro dono no host (`sudo chown -R podman: CAMINHO`, dentro do sandbox, desfaz). No [modo isolado](#modo-isolado) isso fica na cópia: o `apply` grava no projeto como o seu usuário.
 
 Para pacotes de sistema de que o projeto precisa sempre, declare-os no host; o `sandbox` cria uma imagem só para o projeto, e eles sobrevivem à recriação:
 
 ```bash
-./sandbox.sh packages add postgresql ffmpeg   # nomes de pacotes do Fedora
-./sandbox.sh packages                         # lista
+./sandbox.sh packages add postgresql ffmpeg            # repositórios oficiais do Arch
+./sandbox.sh packages add aur/visual-studio-code-bin   # AUR: sempre com o prefixo aur/
+./sandbox.sh packages                                  # lista
 ./sandbox.sh packages remove ffmpeg
 ```
 
-A lista fica no host (`~/.config/sandbox-ai/`), fora do alcance do agente, e vale no próximo `up`, `shell` ou `ai`.
+A lista fica no host (`~/.config/sandbox-ai/`), fora do alcance do agente, e vale no próximo `up`, `shell` ou `ai`. Um nome sem prefixo só é procurado nos repositórios oficiais, então um erro de digitação nunca instala algo do AUR.
+
+Um aplicativo gráfico instalado assim abre pelo perfil `gui`: `./sandbox.sh gui -- code /workspace`. No WSL, o VS Code para e pergunta se você quer mesmo usar a versão Linux; para pular a pergunta, `./sandbox.sh gui -- env DONT_PROMPT_WSL_INSTALL=1 code /workspace`.
 
 Para pacotes de outra distribuição, use o **distrobox**, que cria ambientes sobre o Podman aninhado, com `/workspace` e o `HOME` do sandbox montados, e onde `sudo` também funciona:
 
@@ -493,6 +501,12 @@ Para liberar espaço:
 
 > **Vindo de uma versão anterior (Compose e proxy)?** Os volumes do OpenCode são reaproveitados, então o login continua valendo. O volume `sandbox_podman-storage` e a imagem `localhost/sandbox-ai:<versão>` não são mais usados e podem ser removidos com `podman volume rm sandbox_podman-storage` e `podman rmi localhost/sandbox-ai:<versão>`.
 
+> **Vindo da imagem Fedora?** A imagem é reconstruída sozinha no próximo comando. Três coisas mudam:
+>
+> - **Pacotes por projeto**: os nomes de `./sandbox.sh packages` agora são os do Arch. Um nome que só existe no Fedora (`gcc-c++`, `python3-devel`...) impede o sandbox desse projeto de subir até ser trocado: `packages remove NOME` e `packages add` com o nome novo.
+> - **`HOME`**: o volume é o mesmo. O que foi compilado contra as bibliotecas do Fedora (módulos nativos do npm, pacotes do `pip`, binários do `cargo`) pode precisar ser reinstalado.
+> - **ARM64**: deixou de ser suportado, porque o Arch só é publicado para x86_64.
+
 ### Replicar em outra máquina
 
 1. Instale os pré-requisitos do host.
@@ -502,7 +516,7 @@ Para liberar espaço:
 
 As imagens são recriadas pelo `blackbox/Containerfile`. Os volumes **não acompanham o clone**; faça backup separado se precisar de sessões, credenciais ou imagens.
 
-A imagem base é fixada por digest e o OpenCode e o starship por versão/SHA-256. Pacotes RPM auxiliares vêm dos repositórios Fedora no momento do build, portanto o resultado é reproduzível no nível de configuração, não uma promessa de build bit a bit idêntico ao longo de anos.
+A imagem base (Arch Linux) é fixada por digest e o OpenCode, o starship e o yay por versão/SHA-256. Os pacotes do Arch vêm de um dia fixo do [Arch Linux Archive](https://archive.archlinux.org/repos/) (`ARCH_SNAPSHOT`, no `Containerfile`), portanto dois builds do mesmo commit instalam as mesmas versões. Isso não é uma promessa de build bit a bit idêntico, nem vale para o AUR, que não tem histórico congelado. Para atualizar os pacotes, troque o digest e a data juntos (veja [ARCHITECTURE.md](blackbox/docs/ARCHITECTURE.md#reprodutibilidade-e-atualização)).
 
 ## Servidor headless e GUI remota
 

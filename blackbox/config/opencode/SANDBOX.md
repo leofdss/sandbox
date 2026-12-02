@@ -19,7 +19,8 @@ Este ambiente existe para você trabalhar com liberdade sem risco para o computa
 ## Instalar ferramentas
 
 - Instale no HOME, onde tudo persiste: `npm install -g` (vai para `~/.local`), `pip install --user`, `cargo install`, `rustup` e binários em `~/.local/bin`.
-- `sudo` funciona sem senha e é root só dentro do sandbox. Para pacotes de sistema: `sudo dnf install -y NOME` (a imagem é Fedora). Eles somem quando o container é recriado: se o projeto precisar de um pacote sempre, peça ao usuário para rodar `sandbox packages add NOME` no computador dele.
+- `sudo` funciona sem senha e é root só dentro do sandbox. A imagem é Arch Linux, com os repositórios congelados num dia fixo. Para pacotes de sistema: `sudo pacman -S --noconfirm NOME`, sem `-y` nem `-Syu`, que aqui não trazem nada novo. O que não estiver nos repositórios oficiais costuma estar no AUR: `yay -S --noconfirm NOME`, sem `sudo`.
+- Pacotes de sistema somem quando o container é recriado: se o projeto precisar de um sempre, peça ao usuário para rodar `sandbox packages add NOME` (ou `aur/NOME`, se for do AUR) no computador dele.
 - Não use `sudo` para criar ou alterar arquivos em `/workspace` ou no HOME: eles passam a pertencer ao root, e o usuário deixa de conseguir editá-los no computador dele. Se acontecer, devolva com `sudo chown -R podman: CAMINHO`. `podman` e `distrobox` rodam sem `sudo`.
 - Para pacotes de outra distribuição (`apt`), crie um distrobox, onde `sudo` também funciona: `distrobox create -n dev -i docker.io/library/ubuntu:24.04` e `distrobox enter dev`. O `/workspace` aparece no mesmo caminho.
 - `tmux` está instalado, para processos longos, e as bibliotecas de navegadores headless também (o Chromium do Playwright ou do Puppeteer funciona depois de baixado).

@@ -1,102 +1,145 @@
 # syntax=docker/dockerfile:1
 
-# Multi-arch digest for quay.io/podman/stable:v6.1.3-immutable.
-# Update deliberately; do not replace it with a floating tag.
-FROM quay.io/podman/stable:v6.1.3-immutable@sha256:4cc31850c189386faca95d72988fe9573b3df06360cb65aea3ff5b17a04d0454
+# Digest of quay.io/archlinux/archlinux:base-20261130.0.633059, the official
+# Arch Linux image (x86_64, the only architecture Arch publishes). Update
+# deliberately, together with ARCH_SNAPSHOT; do not replace it with a
+# floating tag.
+FROM quay.io/archlinux/archlinux:base-20261130.0.633059@sha256:6f4d47524e56728f121ec649f3eccaaa773c157473c414353cc82e4111ab76ab
 
+# Day of the Arch Linux Archive that the repositories are frozen at. Arch is
+# a rolling release: the live mirrors only keep the newest version of each
+# package, so an image built last week would ask them for files that are
+# gone, and installing one new package over older ones is a partial upgrade,
+# which Arch does not support. Never older than the base image.
+ARG ARCH_SNAPSHOT=2026/12/01
 ARG OPENCODE_VERSION=2.4.1
 ARG STARSHIP_VERSION=1.27.0
+ARG YAY_VERSION=13.1.0
 ARG TARGETARCH=amd64
 
 USER root
 
-# The base image already contains Podman, fuse-overlayfs, Git and a "podman"
-# user (UID/GID 1000), with subordinate IDs suitable for nested rootless use.
+# The package databases always come from the snapshot (a CacheServer is never
+# asked for them). The package files come from the regular mirror while it
+# still has those versions, because the archive is slow and stalls under
+# load, and from the archive after that; pacman checks the signatures either
+# way. pacman-key --init creates the local signing key, which the official
+# image is published without; "-Syu" brings the base image to the day of the
+# snapshot. The databases stay in the image, so "pacman -S NAME" works later
+# without "-y", in the sandbox and in the images of "sandbox packages".
+# pacman gives up on a file whose connection stalls for ten seconds, and one
+# such file among some four hundred fails the whole transaction: the next
+# attempt only downloads what is missing.
+# Podman, crun and fuse-overlayfs are the nested container engine; base-devel
+# and git are what yay needs to build AUR packages.
 # The X11/GTK/NSS libraries are what a headless browser downloaded by the
 # agent (Playwright, Puppeteer) needs to start; tmux keeps a session alive
 # without a terminal ("sandbox ai --detach").
-RUN dnf -y install \
-      alsa-lib \
-      alsa-utils \
-      at-spi2-atk \
-      atk \
-      bash-completion \
-      ca-certificates \
-      cups-libs \
-      curl \
-      dejavu-sans-fonts \
-      dejavu-sans-mono-fonts \
-      dejavu-serif-fonts \
-      distrobox \
-      fd-find \
-      findutils \
-      fish \
-      fontconfig \
-      foot \
-      gcc \
-      gcc-c++ \
-      git \
-      glibc-langpack-en \
-      iproute \
-      jq \
-      less \
-      libdrm \
-      libXcomposite \
-      libXdamage \
-      libXfixes \
-      libxkbcommon \
-      libXrandr \
-      make \
-      mesa-dri-drivers \
-      mesa-libEGL \
-      mesa-libGL \
-      mesa-libgbm \
-      mesa-vulkan-drivers \
-      nano \
-      nftables \
-      nodejs \
-      npm \
-      nss \
-      openssh-clients \
-      openssl \
-      pango \
-      pipewire \
-      pipewire-pulseaudio \
-      pipewire-utils \
-      pkgconf-pkg-config \
-      podman-compose \
-      procps-ng \
-      pulseaudio-utils \
-      python3 \
-      python3-pip \
-      ripgrep \
-      rsync \
-      sudo \
-      tar \
-      tmux \
-      unzip \
-      util-linux \
-      wayland-utils \
-      which \
-      xdg-utils \
-      xdpyinfo \
-      xeyes \
-      zip \
-      --exclude=container-selinux \
-    && dnf clean all \
-    && rm -rf /var/cache/dnf /var/log/dnf* /var/log/yum.*
+# Arch splits what the GUI profiles use into more packages than one would
+# guess: the Vulkan drivers come one by one (dzn is the one of the WSLg vGPU,
+# virtio the one of a VM), libva is what loads the video decoding drivers
+# that Mesa ships, and pipewire-audio holds pw-play, pw-record and pw-cat.
+# ex-vi-compat is "vi", which the base image does not have.
+RUN printf '%s\n' \
+      'CacheServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch' \
+      "Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch" \
+      > /etc/pacman.d/mirrorlist \
+    && pacman-key --init \
+    && pacman-key --populate archlinux \
+    && for attempt in 1 2 3; do \
+      pacman -Syu --noconfirm --needed \
+        alsa-lib \
+        alsa-utils \
+        at-spi2-core \
+        base-devel \
+        bash-completion \
+        ca-certificates \
+        crun \
+        curl \
+        distrobox \
+        ex-vi-compat \
+        fd \
+        findutils \
+        fish \
+        fontconfig \
+        foot \
+        fuse-overlayfs \
+        gcc \
+        git \
+        iproute2 \
+        jq \
+        less \
+        libcups \
+        libdrm \
+        libpulse \
+        libva \
+        libxcomposite \
+        libxdamage \
+        libxfixes \
+        libxkbcommon \
+        libxrandr \
+        make \
+        mesa \
+        nano \
+        nftables \
+        nodejs-lts-jod \
+        npm \
+        nss \
+        openssh \
+        openssl \
+        pango \
+        pipewire \
+        pipewire-audio \
+        pkgconf \
+        podman \
+        podman-compose \
+        procps-ng \
+        python \
+        python-pip \
+        ripgrep \
+        rsync \
+        sudo \
+        tar \
+        tmux \
+        ttf-dejavu \
+        unzip \
+        util-linux \
+        vulkan-dzn \
+        vulkan-intel \
+        vulkan-nouveau \
+        vulkan-radeon \
+        vulkan-swrast \
+        vulkan-virtio \
+        wayland-utils \
+        which \
+        xdg-utils \
+        xorg-xdpyinfo \
+        xorg-xeyes \
+        zip \
+      && break; \
+    done \
+    && rm -rf /var/cache/pacman/pkg/* /var/log/pacman.log
 
-# Install the official glibc CLI, never via "curl | bash". Both architecture
-# checksums come from the immutable v2.4.1 GitHub release.
+# What quay.io/podman/stable sets up for rootless Podman inside a container:
+# the "podman" user (UID/GID 1000) with subordinate IDs below 65536, and the
+# file capabilities of newuidmap and newgidmap, which the Arch image is
+# published without. The interactive shell inside the sandbox is fish,
+# whatever the host uses. The base image has no en_US.UTF-8 locale.
+RUN useradd --create-home --uid 1000 --user-group --shell /usr/bin/fish podman \
+    && printf 'podman:1:999\npodman:1001:64535\n' | tee /etc/subuid > /etc/subgid \
+    && setcap cap_setuid=ep /usr/bin/newuidmap \
+    && setcap cap_setgid=ep /usr/bin/newgidmap \
+    && echo 'en_US.UTF-8 UTF-8' > /etc/locale.gen \
+    && locale-gen
+
+# Install the official glibc CLI, never via "curl | bash". The checksum comes
+# from the immutable v2.4.1 GitHub release; the "baseline" build does not
+# require AVX2.
 RUN set -eux; \
     case "${TARGETARCH}" in \
       amd64) \
         asset="opencode-linux-x64-baseline.tar.gz"; \
         checksum="9ddd18e3faf64eaeccf6a0fcbc96a5c7a14520ae5fd5b61e5be51d894f478b47" \
-        ;; \
-      arm64) \
-        asset="opencode-linux-arm64.tar.gz"; \
-        checksum="cb28cf94541aeb62a4b2ea5997a99b5dd6bae595a772f36fbe279299f2032a4f" \
         ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
@@ -109,17 +152,13 @@ RUN set -eux; \
     opencode --version; \
     rm -f "/tmp/${asset}"
 
-# Starship is not packaged by Fedora. Static musl build from the official
-# release; checksums match the .sha256 files published with v1.27.0.
+# Static musl build of starship from the official release; the checksum
+# matches the .sha256 file published with v1.27.0.
 RUN set -eux; \
     case "${TARGETARCH}" in \
       amd64) \
         asset="starship-x86_64-unknown-linux-musl.tar.gz"; \
         checksum="10c8eb4cb3b761d9bf59ea828444c2dab36c900b7d69a69e08814b286969df89" \
-        ;; \
-      arm64) \
-        asset="starship-aarch64-unknown-linux-musl.tar.gz"; \
-        checksum="341f5cbf24699fa0b27ec88965ad25f862ea09e15d35a543fd6ffdff1d2aa00d" \
         ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
@@ -133,13 +172,37 @@ RUN set -eux; \
     # Plain-symbol preset: renders in any host terminal, no Nerd Font needed.
     starship preset no-nerd-font -o /etc/starship.toml; \
     chmod 0644 /etc/starship.toml; \
-    rm -f "/tmp/${asset}"; \
-    # Interactive shell inside the sandbox is fish, whatever the host uses.
-    usermod --shell /usr/bin/fish podman
+    rm -f "/tmp/${asset}"
+
+# yay builds and installs packages of the AUR, which is not an official
+# repository. Binary of the official release; the AUR package yay-bin
+# publishes the same checksum. It links to libalpm: the pacman of a newer
+# snapshot may need a newer yay, and "yay --version" fails the build then.
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) \
+        asset="yay_${YAY_VERSION}_x86_64"; \
+        checksum="18acab0ff3aa3927eba21cd774bac52cfd6dd366dc68b0d1a12b10120190cd3c" \
+        ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --tlsv1.2 -fL \
+      "https://github.com/Jguer/yay/releases/download/v${YAY_VERSION}/${asset}.tar.gz" \
+      -o "/tmp/${asset}.tar.gz"; \
+    echo "${checksum}  /tmp/${asset}.tar.gz" | sha256sum -c -; \
+    tar -xzf "/tmp/${asset}.tar.gz" -C /tmp; \
+    install -m 0755 "/tmp/${asset}/yay" /usr/local/bin/yay; \
+    install -D -m 0644 "/tmp/${asset}/fish" /usr/local/share/fish/vendor_completions.d/yay.fish; \
+    install -D -m 0644 "/tmp/${asset}/bash" /usr/local/share/bash-completion/completions/yay; \
+    yay --version; \
+    rm -rf "/tmp/${asset}" "/tmp/${asset}.tar.gz"
 
 COPY --chmod=0755 scripts/entrypoint.sh /usr/local/bin/sandbox-entrypoint
 COPY --chmod=0755 scripts/healthcheck.sh /usr/local/bin/sandbox-healthcheck
 COPY --chmod=0755 scripts/verify.sh /usr/local/bin/sandbox-verify
+# Defaults of the nested Podman; each file says what it is for.
+COPY --chmod=0644 config/containers.conf /etc/containers/containers.conf.d/50-sandbox.conf
+COPY --chmod=0644 config/registries.conf /etc/containers/registries.conf.d/20-sandbox.conf
 COPY --chmod=0755 scripts/distrobox-podman.sh /usr/local/libexec/sandbox/distrobox-bin/podman
 COPY --chmod=0755 scripts/distrobox-wrapper.sh /usr/local/libexec/sandbox/distrobox-wrapper
 COPY --chmod=0644 config/distrobox.conf /etc/distrobox/distrobox.conf
@@ -176,9 +239,19 @@ COPY --chmod=0755 scripts/snapshot.sh /usr/local/libexec/sandbox/snapshot
 COPY --chmod=0755 scripts/workcopy.py /usr/local/libexec/sandbox/workcopy
 COPY --chmod=0755 scripts/forward.py /usr/local/libexec/sandbox/forward
 
+# Podman lets the container hold these capabilities at most, whatever the
+# defaults in the host's containers.conf. They are Podman's own defaults, the
+# list quay.io/podman/stable asks for; the agent runs as UID 1000 and holds
+# none of them until it uses sudo.
+LABEL io.containers.capabilities="CHOWN,DAC_OVERRIDE,FOWNER,FSETID,KILL,NET_BIND_SERVICE,SETFCAP,SETGID,SETPCAP,SETUID,SYS_CHROOT"
+
 # The whole HOME is a persistent volume. User-level installs (npm -g,
 # pip --user, cargo, rustup) land in it and survive container recreation;
-# image-managed tools keep precedence in PATH.
+# image-managed tools keep precedence in PATH. Arch marks its Python as
+# externally managed and pip would refuse "--user" installs:
+# PIP_BREAK_SYSTEM_PACKAGES lets them through, into HOME only (sudo does not
+# pass the variable on). BUILDAH_ISOLATION is what "podman build" needs when
+# it is itself inside a container.
 ENV HOME=/home/podman \
     XDG_CONFIG_HOME=/home/podman/.config \
     XDG_DATA_HOME=/home/podman/.local/share \
@@ -186,6 +259,8 @@ ENV HOME=/home/podman \
     XDG_RUNTIME_DIR=/run/user/1000 \
     PATH=${PATH}:/home/podman/.local/bin:/home/podman/.cargo/bin \
     NPM_CONFIG_PREFIX=/home/podman/.local \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    BUILDAH_ISOLATION=chroot \
     LANG=en_US.UTF-8 \
     LC_ALL=en_US.UTF-8 \
     TERM=xterm-256color \

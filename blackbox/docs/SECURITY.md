@@ -22,7 +22,7 @@ O projeto **não** promete conter um exploit de kernel, um adversário com contr
 | Rede | Firewall no namespace de rede: internet pública IPv4 liberada; host, rede local e IPv6 rejeitados. Nenhuma porta publicada por padrão; o `forward` publica só em `127.0.0.1`, por um container à parte. |
 | Credenciais | Nenhuma variável de provedor herdada; volumes separados e `.env` no `.gitignore`. Do host só vem a identidade de autor do Git. |
 | OpenCode | Servidor privado; leituras sensíveis negadas; confirmação para o que sai do sandbox. |
-| Supply chain | Digest multi-arquitetura da base e SHA-256 dos binários OpenCode e starship. |
+| Supply chain | Digest da imagem base (Arch Linux), repositórios oficiais congelados num dia do Arch Linux Archive, com pacotes assinados (checagem S-24), e SHA-256 dos binários OpenCode, starship e yay. O AUR fica fora disso (veja [Pacotes do AUR](#pacotes-do-aur)). |
 
 Cada controle acima é verificado em execução por `./sandbox validate` ([`scripts/validate.sh`](../scripts/validate.sh)), que inspeciona os containers de fora (`podman inspect`) e de dentro (`/proc`, `/dev`, rede). Uma mudança que faça alguma checagem falhar quebra um requisito; altere este documento e a checagem juntos apenas quando o requisito mudar de propósito.
 
@@ -127,7 +127,7 @@ Limites que permanecem:
 
 ### `/dev/fuse`
 
-O `fuse-overlayfs` aninhado precisa desse dispositivo. Ele aumenta a superfície em comparação a um container comum, mas evita conceder `--privileged` e o socket do motor do host. Não adicione `/dev/kvm`, `/dev/snd`, dispositivos de bloco ou outros nós sem necessidade documentada.
+O storage do Podman aninhado usa o overlay nativo do kernel onde ele funciona sem privilégio, e aí o dispositivo fica sem uso. Ele existe para o `fuse-overlayfs`, a que o Podman recorre onde o overlay nativo não está disponível (kernel antigo, ou um sistema de arquivos do host que não o aceita). Ele aumenta a superfície em comparação a um container comum, mas evita conceder `--privileged` e o socket do motor do host. Não adicione `/dev/kvm`, `/dev/snd`, dispositivos de bloco ou outros nós sem necessidade documentada.
 
 ### `--security-opt label=disable`
 
@@ -163,9 +163,22 @@ O que muda, e é aceito:
 
 - o agente pode alterar tudo dentro do próprio container, inclusive as regras gerenciadas do OpenCode em `/etc/opencode` e os scripts em `/usr/local`. Essas regras deixam de ser imutáveis para ele; já eram uma segunda linha (veja [Permissões do OpenCode](#permissões-do-opencode)), e a contenção não depende delas. O firewall, os snapshots e a cópia isolada rodam em outros containers, a partir da imagem, e não são afetados. `./sandbox validate` acusa alterações nos scripts e nas políticas que compara com o repositório (checagem H-07; não cobre todo o sistema do container), e recriar o container (`./sandbox down` e `./sandbox up`) devolve tudo ao estado da imagem;
 - arquivos criados com `sudo` em `/workspace` ou no `HOME` pertencem ao root do container, que no host é um UID subordinado: fora do sandbox você pode não conseguir editá-los nem apagá-los. Dentro do sandbox, `sudo chown -R podman: CAMINHO` devolve a propriedade; no host, `podman unshare chown -R 0:0 CAMINHO` faz o mesmo. Isso já acontecia com o `sudo` de um distrobox. No modo isolado o dono fica na cópia: o que o `apply` grava no projeto é sempre do seu usuário (autoteste de `scripts/workcopy.py`, checagem H-08);
-- pacotes instalados com `sudo dnf install` ficam na camada descartável do container e somem quando ele é recriado. Para os permanentes continua valendo `./sandbox packages`.
+- pacotes instalados com `sudo pacman -S` (ou com `yay -S`, que chama o `sudo`) ficam na camada descartável do container e somem quando ele é recriado. Para os permanentes continua valendo `./sandbox packages`.
 
 Não troque esse `sudo` por `--user 0` e não adicione capabilities ao container do agente: é o bounding set que mantém esse root contido.
+
+### Pacotes do AUR
+
+O AUR (Arch User Repository) não é um repositório oficial. Cada pacote é uma receita (`PKGBUILD`) publicada por um usuário, sem revisão nem assinatura do Arch, que o `yay` baixa e **executa** para construir o pacote. Instalar do AUR é rodar código de terceiros; a imagem traz o `yay` a pedido do usuário, para ampliar o que dá para instalar.
+
+Há dois caminhos, com contenção diferente:
+
+- **dentro do sandbox** (`yay -S NOME`): a receita roda como o usuário do agente, atrás do firewall, e o pacote fica na camada descartável do container. O alcance é o que o agente já tem: o workspace, o `HOME` compartilhado e a internet pública;
+- **`./sandbox packages add aur/NOME`**: a receita roda durante o `podman build` da imagem do projeto, no host. O build é rootless e não monta nada do host, mas usa a rede comum do Podman, **sem o firewall do sandbox**: uma receita consegue alcançar a rede local enquanto constrói. O que ela instalar fica na imagem do projeto.
+
+No `packages`, o prefixo `aur/` é obrigatório. Um nome sem ele só é procurado nos repositórios oficiais, cujos pacotes são assinados, de modo que um erro de digitação nunca instala um pacote do AUR de nome parecido (checagem S-25). A lista fica no host, fora do alcance do agente (veja [Credenciais e dados](#credenciais-e-dados)): é sempre você quem decide o que entra na imagem. Antes de acrescentar um pacote, leia a receita em `https://aur.archlinux.org/packages/NOME` e prefira os populares e mantidos.
+
+Uma receita deliberadamente hostil está fora do modelo de ameaça (erro, não malícia), como qualquer outro código que o agente baixe e execute.
 
 ## O que o socket do host evitaria expor
 
@@ -185,7 +198,7 @@ Não coloque segredos em `.env`, `opencode.jsonc`, prompts ou `Containerfile`. `
 
 A única informação pessoal que sai do host para o sandbox é a identidade de autor do Git: o nome e o endereço da configuração global, copiados no primeiro uso para o `~/.gitconfig` do sandbox, onde ainda não houver uma. Não é uma credencial (aparece em todo commit), mas fica legível para qualquer agente em qualquer projeto; `SANDBOX_GIT_IDENTITY=0` desliga a cópia.
 
-O que o `sandbox` anota sobre cada projeto (caminho da pasta, lista de pacotes extras, modo isolado) fica no host, em `~/.config/sandbox-ai/`, que nenhum container monta e onde nenhum workspace pode ficar. O agente não consegue, portanto, acrescentar pacotes à imagem do projeto nem desligar o modo isolado. Os pacotes de `./sandbox packages` vêm dos repositórios do Fedora e são instalados como root durante o build de uma imagem derivada (`localhost/sandbox-ai:pkg-<hash>`), nunca no container em execução. O que o agente instala com `sudo dnf install` fica só na camada descartável do container dele, não na imagem.
+O que o `sandbox` anota sobre cada projeto (caminho da pasta, lista de pacotes extras, modo isolado) fica no host, em `~/.config/sandbox-ai/`, que nenhum container monta e onde nenhum workspace pode ficar. O agente não consegue, portanto, acrescentar pacotes à imagem do projeto nem desligar o modo isolado. Os pacotes de `./sandbox packages` são instalados durante o build de uma imagem derivada (`localhost/sandbox-ai:pkg-<hash>`), nunca no container em execução: os dos repositórios oficiais do Arch, como root; os marcados com `aur/`, pelo `yay` (veja [Pacotes do AUR](#pacotes-do-aur)). O que o agente instala com `sudo pacman -S` ou `yay -S` fica só na camada descartável do container dele, não na imagem.
 
 O `HOME` do sandbox é o volume `sandbox_home`, compartilhado por todos os projetos; as credenciais conectadas pela TUI ficam no volume `sandbox_opencode-data`. O que você criar ali (uma chave SSH, um token) fica ao alcance de qualquer agente em qualquer projeto. Por isso:
 

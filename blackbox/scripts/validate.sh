@@ -474,6 +474,50 @@ EOF
 }
 check S-23 'o script só cria containers com os argumentos conferidos (quatro chamadas de podman run)' s23
 
+# S-24: o Arch é rolling release. Os bancos de pacotes vêm de um único
+# `Server`, o snapshot datado do Arch Linux Archive, e a imagem base é fixada
+# por digest. Com um espelho comum como `Server`, um `pacman -S` numa imagem
+# com alguns dias viraria upgrade parcial, e dois builds do mesmo commit
+# instalariam versões diferentes. Um `CacheServer` não fornece bancos, só os
+# arquivos dos pacotes, que o pacman confere pela assinatura.
+s24() {
+    local file="${ROOT_DIR}/Containerfile" servers
+    [[ "$(grep -cE '^FROM ' "${file}")" == 1 ]] || { echo 'o Containerfile deve ter um único FROM'; return 1; }
+    grep -qE '^FROM [^[:space:]]+@sha256:[0-9a-f]{64}$' "${file}" || { echo 'imagem base sem digest'; return 1; }
+    grep -qE '^ARG ARCH_SNAPSHOT=[0-9]{4}/[0-9]{2}/[0-9]{2}$' "${file}" \
+        || { echo 'ARCH_SNAPSHOT não é um dia AAAA/MM/DD'; return 1; }
+    servers="$(grep -oE "(^|[^[:alnum:]])Server = [^'\"[:space:]]+" "${file}" | sed -E 's/^[^S]*//')"
+    # shellcheck disable=SC2016  # texto literal do Containerfile
+    [[ "${servers}" == 'Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch' ]] \
+        || { printf 'Server do pacman no Containerfile:\n%s\n' "${servers:-nenhum}"; return 1; }
+}
+check S-24 'imagem base por digest e bancos de pacotes só do snapshot datado' s24
+
+# S-25: o AUR não é revisado nem assinado pelo Arch. Na imagem de um projeto,
+# só um nome escrito como "aur/NOME" chega ao yay; um nome simples é pedido
+# apenas ao pacman, que só conhece os repositórios oficiais. Assim um erro de
+# digitação em `packages add` nunca instala um pacote do AUR. A função é
+# executada de verdade, com uma lista de exemplo, e o yay não pode aparecer
+# em nenhum outro ponto do script.
+s25() {
+    local body out aur_line others
+    body="$(sed -n '/^derived_containerfile() {$/,/^}$/p' "${SANDBOX}")"
+    [[ -n "${body}" ]] || { echo 'derived_containerfile não encontrada no script'; return 1; }
+    out="$(IMAGE=base bash -c "${body}"$'\n''derived_containerfile "$1"' _ $'aur/from-aur\nfrom-repo')" \
+        || { echo 'derived_containerfile falhou'; return 1; }
+    aur_line="$(grep -E '(^|[[:space:]])yay ' <<<"${out}")"
+    others="$(grep -vE '(^|[[:space:]])yay ' <<<"${out}")"
+    [[ "${aur_line}" == *' aur/from-aur '* && "${aur_line}" != *from-repo* ]] \
+        || { printf 'linha do yay:\n%s\n' "${aur_line:-nenhuma}"; return 1; }
+    [[ "${others}" == *'pacman -S --noconfirm --needed from-repo '* && "${others}" != *from-aur* ]] \
+        || { printf 'linhas sem yay:\n%s\n' "${others}"; return 1; }
+    out="$(IMAGE=base bash -c "${body}"$'\n''derived_containerfile "$1"' _ from-repo)" && [[ "${out}" != *yay* ]] \
+        || { echo 'lista só com pacotes oficiais chama o yay'; return 1; }
+    [[ "$(grep -cE '(^|[^[:alnum:]_])yay ' <<<"${SANDBOX_CODE}")" == 1 ]] \
+        || { echo 'o yay só pode ser chamado em derived_containerfile'; return 1; }
+}
+check S-25 'pacotes por projeto: só aur/NOME vai ao AUR' s25
+
 if [[ "${static_only}" == 1 ]]; then
     printf '\nresultado: %d passou, %d falhou, %d ignorado (modo --static)\n' "${passed}" "${failed}" "${skipped}"
     [[ "${failed}" == 0 ]] || { printf 'falhas: %s\n' "${failures[*]}"; exit 1; }

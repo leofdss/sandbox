@@ -19,6 +19,10 @@ starship --version | sed -n 1p
 rsync --version | sed -n 1p
 tmux -V
 distrobox version
+# yay links to the libalpm of the image's pacman. The package databases of the
+# snapshot are in the image, so "pacman -S NAME" needs no "-y".
+yay --version
+pacman -Si pacman >/dev/null || fail 'the package databases are missing; "pacman -S NAME" would fail'
 # The interactive shell is fish no matter which shell the host uses.
 test "$(getent passwd "$(id -un)" | cut -d: -f7)" = /usr/bin/fish
 fish -ic 'functions -q fish_prompt; and string match -q "*starship*" (functions fish_prompt)' \
@@ -151,6 +155,10 @@ printf '%s\n' '== Nested rootless Podman =='
 test ! -e /run/user/1000/podman/podman.sock
 test -c /dev/fuse
 podman info --format 'driver={{.Store.GraphDriverName}} rootless={{.Host.Security.Rootless}} network={{.Host.NetworkBackend}}'
+# There is no journald in the sandbox: with it as the log driver, which is
+# what the distribution sets, "podman logs" shows nothing.
+test "$(podman info --format '{{.Host.LogDriver}}')" = k8s-file \
+    || fail 'nested Podman does not log to files; "podman logs" would show nothing'
 
 if [[ "${VERIFY_PULL:-1}" == "1" ]]; then
     podman run --rm \

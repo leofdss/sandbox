@@ -30,7 +30,7 @@ Uma trava por projeto (`flock`) serializa os comandos que criam, removem ou copi
 
 Há dois níveis de user namespaces. No host, o processo continua sem root. O modo `keep-id:uid=1000,gid=1000` mapeia o UID/GID de quem chamou o Podman para o usuário `podman` dentro do container, independentemente de o UID do host ser 1000. Isso preserva a propriedade dos arquivos no bind mount.
 
-O usuário interno já existe na imagem oficial e possui faixas em `/etc/subuid` e `/etc/subgid` que evitam o UID 1000. Assim, o Podman aninhado pode criar seus próprios mapeamentos.
+O usuário interno (`podman`, UID 1000) é criado no `Containerfile`, com faixas em `/etc/subuid` e `/etc/subgid` que evitam o UID 1000. Assim, o Podman aninhado pode criar seus próprios mapeamentos.
 
 ## Um sandbox por projeto
 
@@ -47,21 +47,21 @@ Isso limita o estrago de um erro ao projeto em uso e permite manter vários sand
 | Podman aninhado rootless, `/dev/fuse`, sem `--privileged` | Storage e lifecycle separados; menos privilégios | SELinux externo precisa de exceção; há complexidade de UID e rede | **Adotada** |
 | VM dedicada | Forte separação de kernel | Mais recursos e operação | Fora do objetivo |
 
-A imagem deriva de `quay.io/podman/stable:v6.1.3-immutable` pelo digest multi-arquitetura. A configuração oficial dessa imagem já usa `fuse-overlayfs`, usuário UID 1000 e defaults destinados a Podman-em-Podman.
+A imagem deriva da imagem oficial do Arch Linux (`quay.io/archlinux/archlinux`), fixada por digest. O `Containerfile` recria nela o que a imagem oficial `quay.io/podman/stable` prepara para Podman-em-Podman: o usuário `podman` (UID 1000) com subordinate IDs, as file capabilities de `newuidmap` e `newgidmap` (a imagem do Arch é publicada sem elas) e os defaults de [`config/containers.conf`](../config/containers.conf), em que os containers aninhados usam os namespaces do sandbox, dispensam cgroups e gravam os logs em arquivo (não há journald no sandbox; com o padrão da distribuição, `podman logs` não mostraria nada). O arquivo é instalado como drop-in em `/etc/containers/containers.conf.d`, porque o Podman lê os drop-ins da distribuição depois de `/etc/containers/containers.conf`. O storage aninhado usa o overlay nativo do kernel; o `fuse-overlayfs` fica instalado para o Podman recorrer a ele onde o overlay nativo não funciona sem privilégio. [`config/registries.conf`](../config/registries.conf) faz nomes de imagem sem registry virem do Docker Hub.
 
-`/dev/fuse` é o único dispositivo do perfil headless. `label=disable` é exigido pela receita oficial para containers aninhados em hosts SELinux e não desativa o SELinux do host. O impacto está documentado em [SECURITY.md](SECURITY.md).
+`/dev/fuse` é o único dispositivo do perfil headless; quem o usa é o `fuse-overlayfs`, quando o Podman aninhado recorre a ele. `label=disable` é exigido pela receita oficial para containers aninhados em hosts SELinux e não desativa o SELinux do host. O impacto está documentado em [SECURITY.md](SECURITY.md).
 
 ## Shell e ferramentas interativas
 
 O shell de login do usuário no container é fish com starship (binário estático fixado por SHA-256), configurado em `/etc/fish/conf.d/sandbox.fish`; assim o ambiente não depende do shell nem da configuração do host. Os scripts do projeto continuam em Bash.
 
-O distrobox é empacotado pelo Fedora e roda sobre o Podman aninhado. Links em `/usr/local/bin` passam os comandos `distrobox*` por `scripts/distrobox-wrapper.sh`, que coloca o shim `scripts/distrobox-podman.sh` primeiro no `PATH` apenas para o distrobox.
+O distrobox vem dos repositórios do Arch e roda sobre o Podman aninhado. Links em `/usr/local/bin` passam os comandos `distrobox*` por `scripts/distrobox-wrapper.sh`, que coloca o shim `scripts/distrobox-podman.sh` primeiro no `PATH` apenas para o distrobox.
 
-O usuário do container tem `sudo` sem senha ([`config/sudoers`](../config/sudoers)); o root que ele dá existe só no user namespace do container (veja [SECURITY.md](SECURITY.md#sudo-sem-senha-no-container-do-agente)). Ferramentas de usuário vão para o `HOME` persistente (`npm install -g` usa `~/.local`; `~/.local/bin` e `~/.cargo/bin` estão no `PATH`). Pacotes de sistema instalados com `sudo dnf install` duram até o container ser recriado; os permanentes ficam na imagem do projeto, e os de outras distribuições, num distrobox.
+O usuário do container tem `sudo` sem senha ([`config/sudoers`](../config/sudoers)); o root que ele dá existe só no user namespace do container (veja [SECURITY.md](SECURITY.md#sudo-sem-senha-no-container-do-agente)). Ferramentas de usuário vão para o `HOME` persistente (`npm install -g` usa `~/.local`; `~/.local/bin` e `~/.cargo/bin` estão no `PATH`). Pacotes de sistema instalados com `sudo pacman -S` ou com `yay -S` (AUR) duram até o container ser recriado; os permanentes ficam na imagem do projeto, e os de outras distribuições, num distrobox.
 
 ### Pacotes por projeto
 
-`./sandbox packages add NOME` grava a lista no host. Na criação do sandbox, `ensure_agent_image` constrói uma imagem derivada (`FROM localhost/sandbox-ai:local`, `dnf install` como root, de volta ao usuário 1000) com a tag `localhost/sandbox-ai:pkg-<hash>`, em que o hash cobre o ID da imagem base e a lista. Reconstruir a base ou mudar a lista gera outra imagem e recria o sandbox. Só o container do agente usa a imagem derivada; o de rede, o de portas e os auxiliares usam sempre a base. O `prune` remove as derivadas que nenhum projeto pede mais.
+`./sandbox packages add NOME` grava a lista no host. Um nome simples é um pacote ou grupo dos repositórios oficiais do Arch; `aur/NOME` é um pacote do AUR. Na criação do sandbox, `ensure_agent_image` constrói uma imagem derivada (`derived_containerfile`: `FROM localhost/sandbox-ai:local`, `pacman -S` como root para os oficiais, `yay -S` como usuário 1000 para os do AUR, já que o `makepkg` se recusa a rodar como root) com a tag `localhost/sandbox-ai:pkg-<hash>`, em que o hash cobre o ID da imagem base e a lista. Os pacotes oficiais vêm do mesmo snapshot da imagem base, sem `-y`; o `yay` constrói com o `HOME` em `/tmp`, porque o `HOME` de verdade é um volume e o que ficasse nele só ocuparia espaço na imagem. Reconstruir a base ou mudar a lista gera outra imagem e recria o sandbox. Só o container do agente usa a imagem derivada; o de rede, o de portas e os auxiliares usam sempre a base. O `prune` remove as derivadas que nenhum projeto pede mais.
 
 ### Agente em segundo plano
 
@@ -79,7 +79,7 @@ A política (o que é liberado, o que é rejeitado e os limites) está em [SECUR
 
 O container `<nome>-net` é criado primeiro, com `--network pasta:--ipv4-only`. Ele executa `scripts/netfilter.sh run <redes do host>`, que carrega uma tabela nftables no gancho `output` e fica parado. O `sandbox` espera o healthcheck confirmar as regras e só então cria o container do agente com `--network container:<nome>-net`. O agente entra num namespace que já está filtrado e não tem capability para alterá-lo.
 
-A configuração da imagem oficial define `netns="host"` para o motor aninhado: “host” nesse caso é o namespace do **sandbox**, não o da máquina. Consequências:
+O [`config/containers.conf`](../config/containers.conf) define `netns="host"` para o motor aninhado: “host” nesse caso é o namespace do **sandbox**, não o da máquina. Consequências:
 
 - containers internos e distroboxes passam pelo mesmo firewall, sem configuração;
 - um serviço de container interno fica em `localhost` do sandbox, na porta em que escuta; o mapeamento de `-p` no motor interno é ignorado e nada é publicado no host real;
@@ -111,7 +111,7 @@ Mudar a lista de portas recria só o `-fwd`. Recriar o sandbox não mexe nele: o
 
 O bind mount do workspace é o único acesso a arquivos comuns do host. `Z` aplica um label SELinux privado quando necessário; isso pode exigir novo relabel caso o mesmo diretório seja compartilhado com outro container.
 
-`/run/user/1000` é criado na camada gravável descartável do container, pertence ao UID 1000 e usa modo 0700. Os perfis GUI montam sockets individuais nesse diretório, sem compartilhar o `XDG_RUNTIME_DIR` completo do host. `/var/tmp` e o storage rootful não utilizado são tmpfs para que as declarações `VOLUME` herdadas da imagem base não deixem volumes anônimos a cada recriação.
+`/run/user/1000` é criado na camada gravável descartável do container, pertence ao UID 1000 e usa modo 0700. Os perfis GUI montam sockets individuais nesse diretório, sem compartilhar o `XDG_RUNTIME_DIR` completo do host. `/var/tmp` e o caminho de storage do Podman rootful, que o sandbox não usa, são tmpfs: os arquivos temporários grandes de pulls e builds aninhados ficam fora da camada gravável do container.
 
 Os containers são recriados só quando a configuração muda. Um hash dos argumentos do `podman run`, da imagem e dos inodes dos sockets e cookies montados fica no rótulo `ai.sandbox.config-id`; se o hash atual for igual, o `sandbox` reutiliza os containers. As redes do host ficam fora do hash, porque são atualizadas no lugar. Trocar de perfil (`up`, `gui`), reconstruir a imagem, mudar a lista de pacotes ou entrar e sair do modo isolado muda o hash; comandos que só precisam de um shell (`shell`, `ai`, `run`, `verify`, `exec`) reutilizam um sandbox GUI que esteja em execução. Os volumes sobrevivem à recriação; os processos e o que foi instalado fora do `HOME` não. Por isso, antes de recriar um sandbox com sessões abertas (`podman exec` em andamento ou um `tmux` do agente), o `sandbox` pede confirmação, ou `--recreate` quando não há terminal.
 
@@ -149,14 +149,16 @@ O container do agente recebe `--memory`, `--memory-swap` (igual à memória, ou 
 
 ## Reprodutibilidade e atualização
 
-- imagem base: tag imutável **e** digest multi-arquitetura;
-- OpenCode: versão 2.4.1, artefato glibc por arquitetura e SHA-256;
-- x86_64 usa o artefato `baseline` para não exigir AVX2;
-- ARM64 usa o artefato oficial correspondente;
+- imagem base: imagem oficial do Arch Linux, tag datada **e** digest. O Arch só publica x86_64, então a imagem não existe para ARM64;
+- pacotes do Arch: um dia fixo do Arch Linux Archive (`ARCH_SNAPSHOT`), nunca anterior à imagem base. Os bancos de pacotes vêm sempre desse snapshot e ficam na imagem; os arquivos dos pacotes vêm de um espelho comum (`CacheServer`) enquanto ele ainda tem aquelas versões, porque o arquivo histórico é lento e trava sob carga, e do arquivo histórico depois disso. O `pacman` confere as assinaturas nos dois casos;
+- OpenCode: versão 2.4.1, artefato glibc `baseline` (não exige AVX2) e SHA-256;
+- starship e yay: binários do release oficial, por versão e SHA-256. O yay liga com a `libalpm` do `pacman`: um snapshot com um `pacman` mais novo pode exigir um yay mais novo, e o build falha em `yay --version` quando isso acontece;
 - download por HTTPS, sem `curl | bash`;
-- RPMs auxiliares: repositórios Fedora resolvidos durante o build.
+- AUR: não tem histórico congelado. Um pacote `aur/NOME` é construído com a receita que estiver publicada no dia do build.
 
-A imagem local é sempre `localhost/sandbox-ai:local` (as derivadas com pacotes de um projeto são `localhost/sandbox-ai:pkg-<hash>`); a versão do OpenCode fica só no `Containerfile`. O `build` grava nela o rótulo `ai.sandbox.source`, um hash do `Containerfile` e de tudo o que ele copia (`COPY`) desta pasta. Antes de usar a imagem, o `sandbox` compara o rótulo com os arquivos atuais e a reconstrói se forem diferentes: o script do host e os da imagem trocam argumentos entre si, e uma imagem de outra versão os interpretaria errado (um `restore -- CAMINHO` restauraria tudo, por exemplo). O container `-fwd`, que sobrevive às recriações, também é refeito com a imagem nova. Para atualizar, altere versão, digest e checksums juntos, construa e execute `validate` e `gui-verify`. Tags `latest` não são usadas. O lock garante identidade das duas dependências mais importantes, mas não congela todo o repositório RPM.
+O Arch é rolling release, e por isso o snapshot: os espelhos comuns só guardam a versão mais nova de cada pacote, então uma imagem com alguns dias pediria arquivos que já sumiram, e instalar só o pacote novo sobre os antigos é um upgrade parcial, que o Arch não suporta. Com os repositórios congelados, `pacman -S NOME` funciona sem `-y` no sandbox e nas imagens de `packages`, e `-Syu` não muda nada. O custo é que os pacotes envelhecem até a próxima atualização: troque o digest da imagem base e `ARCH_SNAPSHOT` juntos. Um snapshot muito antigo acaba falhando por chaves de assinatura expiradas ou por receitas do AUR que pedem versões mais novas.
+
+A imagem local é sempre `localhost/sandbox-ai:local` (as derivadas com pacotes de um projeto são `localhost/sandbox-ai:pkg-<hash>`); a versão do OpenCode fica só no `Containerfile`. O `build` grava nela o rótulo `ai.sandbox.source`, um hash do `Containerfile` e de tudo o que ele copia (`COPY`) desta pasta. Antes de usar a imagem, o `sandbox` compara o rótulo com os arquivos atuais e a reconstrói se forem diferentes: o script do host e os da imagem trocam argumentos entre si, e uma imagem de outra versão os interpretaria errado (um `restore -- CAMINHO` restauraria tudo, por exemplo). O container `-fwd`, que sobrevive às recriações, também é refeito com a imagem nova. Para atualizar, altere versão, digest, data do snapshot e checksums juntos, construa e execute `validate` e `gui-verify`. Tags `latest` não são usadas.
 
 ## Perfis de GUI
 
