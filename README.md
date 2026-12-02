@@ -524,7 +524,7 @@ Regras:
 
 - Ative o hook em cada clone: `git config core.hooksPath .githooks`.
 - Não use `git commit --no-verify` para contornar o bloqueio.
-- Falso positivo: adicione o comentário `gitleaks:allow` na linha e explique o motivo na mensagem do commit.
+- Falso positivo: adicione o comentário `gitleaks:allow` na linha e explique o motivo na mensagem do commit. Se o achado já está num commit publicado, o comentário não o alcança: registre o fingerprint que o gitleaks imprime em `.gitleaksignore`, com o motivo.
 - Valores padrão não secretos ficam em `blackbox/.env.example`; valores reais ficam em `blackbox/.env`, que é ignorado.
 - **Se uma chave chegou a um commit**, revogue-a no provedor imediatamente. Apagar o arquivo ou reescrever o histórico não basta: o GitHub e clones podem manter cópias.
 

@@ -1,0 +1,10 @@
+# Achados do gitleaks confirmados como falso positivo, um por linha, no formato
+# commit:arquivo:regra:linha (o "Fingerprint" que o gitleaks imprime).
+#
+# Só entra aqui o que já está num commit publicado, onde o comentário
+# "gitleaks:allow" na linha não alcança. Cada entrada libera um único achado e
+# leva o motivo. Nunca use para liberar uma chave de verdade: revogue-a.
+
+# SECRET_SCAN_BASE em secret-scan.yml é o hash da árvore vazia do Git, igual em
+# qualquer repositório (git hash-object -t tree /dev/null).
+f182583c4c4dc9f201824d0c30e057b83e682838:.github/workflows/secret-scan.yml:generic-api-key:45
