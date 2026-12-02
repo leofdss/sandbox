@@ -1,0 +1,160 @@
+name: runtime
+
+# Validação em execução em máquinas Linux convencionais, fora do WSL: constrói
+# a imagem, roda ./sandbox.sh validate inteiro e exercita cada comando com
+# .github/scripts/runtime-e2e.sh. O job "ubuntu" usa o próprio runner (Ubuntu
+# com AppArmor e um usuário cujo UID não é 1000). O job "vm" liga, dentro do
+# runner, a imagem de nuvem oficial das outras distribuições do README: Fedora
+# (SELinux), Debian e Arch.
+#
+# Só roda quando disparado à mão (gh workflow run runtime.yml): cada máquina
+# constrói a imagem do zero e o teste depende de serviços externos (espelhos
+# das distribuições, AUR, Docker Hub). A GUI é exercitada com um compositor sem
+# tela e um nó de renderização virtual; GPU e área de trabalho de verdade só
+# numa máquina física.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ubuntu:
+    name: Ubuntu (runner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1, fixada por commit.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Pré-requisitos do README
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q podman fuse-overlayfs uidmap passt
+
+      - name: Sessão de usuário, compositor e áudio de teste
+        # Um passo do Actions não é uma sessão de login. O linger sobe o
+        # systemd do usuário, que cria /run/user/UID e delega os cgroups ao
+        # Podman, como acontece com quem entra pela tela de login. O sway
+        # (sem tela) e o PipeWire fazem o papel da área de trabalho; o vgem,
+        # quando o kernel o tem, o do nó de renderização de uma GPU.
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q dbus-user-session rsync sway xwayland pipewire
+          sudo loginctl enable-linger "$(id -un)"
+          runtime_dir="/run/user/$(id -u)"
+          for _ in $(seq 1 30); do
+            [[ ! -S "${runtime_dir}/bus" ]] || break
+            sleep 1
+          done
+          [[ -S "${runtime_dir}/bus" ]]
+          {
+            echo "XDG_RUNTIME_DIR=${runtime_dir}"
+            echo "DBUS_SESSION_BUS_ADDRESS=unix:path=${runtime_dir}/bus"
+          } >> "${GITHUB_ENV}"
+          if sudo modprobe vgem 2>/dev/null; then
+            # Numa área de trabalho, o logind dá esse acesso ao usuário da
+            # sessão. Depois do udev, que aplica as permissões padrão ao nó.
+            sudo udevadm settle
+            [[ ! -e /dev/dri/renderD128 ]] || sudo chmod 666 /dev/dri/renderD128
+          fi
+
+      - name: Teste de ponta a ponta
+        env:
+          E2E_GUI: "1"
+        run: bash .github/scripts/runtime-e2e.sh
+
+  vm:
+    name: ${{ matrix.distro }} (VM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # "prerequisites" é o comando do README para a distribuição;
+          # "test_tools", o que só o teste usa (Git, rsync e a sessão gráfica).
+          - distro: Fedora
+            image: https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
+            checksums: https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-45-1.4-x86_64-CHECKSUM
+            checksum_tool: sha256sum
+            prerequisites: sudo dnf install -y podman fuse-overlayfs
+            test_tools: sudo dnf install -y git rsync tar sway xorg-x11-server-Xwayland pipewire
+          - distro: Debian
+            image: https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2
+            checksums: https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS
+            checksum_tool: sha512sum
+            prerequisites: sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q podman fuse-overlayfs uidmap passt
+            test_tools: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q git rsync curl dbus-user-session sway xwayland pipewire
+          - distro: Arch
+            image: https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2
+            checksums: https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2.SHA256
+            checksum_tool: sha256sum
+            prerequisites: sudo pacman -Syu --noconfirm podman fuse-overlayfs passt
+            test_tools: sudo pacman -S --noconfirm git rsync sway xorg-xwayland pipewire
+    env:
+      IMAGE_URL: ${{ matrix.image }}
+      CHECKSUMS_URL: ${{ matrix.checksums }}
+      CHECKSUM_TOOL: ${{ matrix.checksum_tool }}
+      PREREQUISITES: ${{ matrix.prerequisites }}
+      TEST_TOOLS: ${{ matrix.test_tools }}
+      VM_MEMORY: "10240"
+    steps:
+      - name: Checkout
+        # actions/checkout v7.0.1, fixada por commit.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: QEMU com KVM
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils xorriso
+          # O runner expõe o /dev/kvm só ao root e ao grupo kvm.
+          sudo chmod 666 /dev/kvm
+          df -h / | sed -n 2p
+
+      - name: Imagem de nuvem da distribuição
+        # A soma vem do arquivo publicado pela distribuição; --ignore-missing
+        # falha se nenhuma linha dele conferir com a imagem baixada.
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          curl -fsSL --retry 3 -o "$(basename "${IMAGE_URL}")" "${IMAGE_URL}"
+          curl -fsSL --retry 3 -o checksums "${CHECKSUMS_URL}"
+          "${CHECKSUM_TOOL}" --check --ignore-missing checksums
+
+      - name: Ligar a VM
+        run: bash .github/scripts/runtime-vm.sh start "${RUNNER_TEMP}/$(basename "${IMAGE_URL}")"
+
+      - name: Pré-requisitos do README
+        run: bash .github/scripts/runtime-vm.sh ssh "${PREREQUISITES}"
+
+      - name: Ferramentas do teste
+        # Reinicia depois: a atualização do Arch pode trocar o kernel, e os
+        # módulos do que está em execução deixam de existir no disco.
+        run: |
+          set -euo pipefail
+          bash .github/scripts/runtime-vm.sh ssh "${TEST_TOOLS}"
+          bash .github/scripts/runtime-vm.sh reboot
+
+      - name: Teste de ponta a ponta
+        run: |
+          set -euo pipefail
+          tar -c --exclude=./.git . | bash .github/scripts/runtime-vm.sh ssh 'mkdir -p sandbox && tar -x -C sandbox'
+          # Nó de renderização de teste, como no job do Ubuntu, onde o kernel tiver o vgem.
+          bash .github/scripts/runtime-vm.sh ssh 'if sudo modprobe vgem 2>/dev/null; then sudo udevadm settle; [[ ! -e /dev/dri/renderD128 ]] || sudo chmod 666 /dev/dri/renderD128; fi'
+          bash .github/scripts/runtime-vm.sh ssh 'cd sandbox && E2E_GUI=1 bash .github/scripts/runtime-e2e.sh'
+
+      - name: Console da VM
+        if: failure()
+        run: tail -n 80 "${RUNNER_TEMP}/vm/console.log" || true

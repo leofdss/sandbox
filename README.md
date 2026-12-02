@@ -546,6 +546,8 @@ Recomendado no GitHub (*Settings → Code security*): ativar **Secret scanning**
 
 Um segundo workflow, `.github/workflows/validate.yml`, roda em todo push e pull request o contrato estático (`validate --static`, que confere os argumentos reais de cada container em todos os perfis e faz a ida e volta dos snapshots e do modo isolado), carrega o ruleset do firewall num namespace de teste e passa o shellcheck nos scripts.
 
+Um terceiro, `.github/workflows/runtime.yml`, faz a validação em execução em máquinas Linux convencionais, fora do WSL, e só roda quando disparado à mão (`gh workflow run runtime.yml`, ou *Actions → runtime → Run workflow*). Ele constrói a imagem, roda o `validate` completo e exercita cada comando (`.github/scripts/runtime-e2e.sh`) no runner do GitHub (Ubuntu, com AppArmor) e em VMs de Fedora (SELinux), Debian e Arch. A GUI é testada com um compositor sem tela e um nó de renderização virtual; GPU e área de trabalho de verdade, só numa máquina física.
+
 ## Guia para agentes de IA
 
 Se você é um agente lendo este repositório **no host**, para alterar o ambiente, siga esta ordem:

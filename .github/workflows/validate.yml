@@ -3,7 +3,8 @@ name: validate
 # Contrato estático do ambiente: sintaxe dos scripts, os argumentos reais de
 # cada container em todos os perfis, a ida e volta dos snapshots e do modo
 # isolado e o ruleset do firewall. A validação em execução
-# (./sandbox.sh validate) precisa de Podman rootless e roda só localmente.
+# (./sandbox.sh validate) precisa de Podman rootless: roda localmente e no
+# workflow runtime, disparado à mão.
 on:
   push:
   pull_request:
@@ -47,4 +48,4 @@ jobs:
 
       - name: shellcheck
         # Versão pré-instalada no runner; só avisos e erros reprovam.
-        run: shellcheck --severity=warning -x sandbox.sh blackbox/sandbox blackbox/scripts/*.sh .githooks/pre-commit
+        run: shellcheck --severity=warning -x sandbox.sh blackbox/sandbox blackbox/scripts/*.sh .githooks/pre-commit .github/scripts/*.sh
